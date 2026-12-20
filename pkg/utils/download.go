@@ -4,8 +4,9 @@ import (
 	"context"
 	"os"
 
-	"github.com/golgoth31/release-installer/pkg/progressbar"
 	"github.com/hashicorp/go-getter"
+
+	"github.com/golgoth31/release-installer/pkg/progressbar"
 )
 
 var defaultProgressBar getter.ProgressTracker = progressbar.New()

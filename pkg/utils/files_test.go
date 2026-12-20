@@ -3,9 +3,10 @@ package utils_test
 import (
 	"os"
 
-	"github.com/golgoth31/release-installer/pkg/utils"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+
+	"github.com/golgoth31/release-installer/pkg/utils"
 )
 
 var _ = Describe("Files", func() {

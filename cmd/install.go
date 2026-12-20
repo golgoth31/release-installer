@@ -4,20 +4,21 @@ import (
 	"fmt"
 	"runtime"
 
+	"github.com/spf13/cobra"
+
 	logger "github.com/golgoth31/release-installer/pkg/log"
 	"github.com/golgoth31/release-installer/pkg/release"
-	"github.com/spf13/cobra"
 )
 
 var (
 	cmdArch    string
 	cmdOs      string
 	cmdDefault bool
-	installCmd = &cobra.Command{ //nolint:exhaustivestruct
+	installCmd = &cobra.Command{
 		Use:   "install [release]",
 		Short: "Install one release",
 		Args:  cobra.ExactArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
+		Run: func(_ *cobra.Command, args []string) {
 			inst := release.New(conf, args[0], cmdVersion)
 			inst.Rel.Spec.Arch = cmdArch
 			inst.Rel.Spec.Os = cmdOs
@@ -42,7 +43,7 @@ var (
 	}
 )
 
-func init() {
+func registerInstallCmd() {
 	rootCmd.AddCommand(installCmd)
 
 	installCmd.PersistentFlags().StringVarP(&cmdOs, "os", "o", runtime.GOOS, "Release binary OS")

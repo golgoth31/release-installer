@@ -4,18 +4,19 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/spf13/cobra"
+
 	logger "github.com/golgoth31/release-installer/pkg/log"
 	"github.com/golgoth31/release-installer/pkg/release"
-	"github.com/spf13/cobra"
 )
 
 var (
 	cmdPurge bool
-	cleanCmd = &cobra.Command{ //nolint:exhaustivestruct
+	cleanCmd = &cobra.Command{
 		Use:   "clean",
 		Short: "Remove a specific release version",
 		Args:  cobra.MaximumNArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
+		Run: func(_ *cobra.Command, args []string) {
 			inst := release.New(conf, args[0], cmdVersion)
 			if cmdVersion == "" {
 				out.StepTitle(fmt.Sprintf("Cleaning %q", args[0]), level1)
@@ -74,7 +75,7 @@ var (
 	}
 )
 
-func init() {
+func registerCleanCmd() {
 	rootCmd.AddCommand(cleanCmd)
 
 	cleanCmd.PersistentFlags().StringVarP(&cmdVersion, "version", "v", "", "Release version to clean (only this one)")

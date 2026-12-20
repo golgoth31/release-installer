@@ -5,10 +5,11 @@ import (
 	"context"
 	"fmt"
 
-	logger "github.com/golgoth31/release-installer/pkg/log"
-	"github.com/golgoth31/release-installer/pkg/utils"
 	"github.com/google/go-github/v32/github"
 	"google.golang.org/protobuf/encoding/protojson"
+
+	logger "github.com/golgoth31/release-installer/pkg/log"
+	"github.com/golgoth31/release-installer/pkg/utils"
 )
 
 // Load reference data from yaml manifest.

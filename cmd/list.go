@@ -3,10 +3,11 @@ package cmd
 import (
 	"fmt"
 
+	"github.com/spf13/cobra"
+
 	logger "github.com/golgoth31/release-installer/pkg/log"
 	"github.com/golgoth31/release-installer/pkg/reference"
 	"github.com/golgoth31/release-installer/pkg/release"
-	"github.com/spf13/cobra"
 )
 
 const (
@@ -17,16 +18,16 @@ var (
 	cmdInstalled bool
 	cmdNumber    int
 	cmdNoFormat  bool
-	listCmd      = &cobra.Command{ //nolint:exhaustivestruct
+	listCmd      = &cobra.Command{
 		Use:   "list [release name]",
 		Short: "List available releases or versions",
 		Args:  cobra.MaximumNArgs(1),
-		Run: func(cmd *cobra.Command, args []string) {
+		Run: func(_ *cobra.Command, args []string) {
 			var list []string
 
 			if len(args) == 0 {
 				// List all available references
-				ref := reference.Reference{} //nolint:exhaustivestruct
+				ref := reference.Reference{}
 
 				if cmdInstalled {
 					out.StepTitle("Installed releases", 1)
@@ -152,7 +153,7 @@ var (
 	}
 )
 
-func init() {
+func registerListCmd() {
 	rootCmd.AddCommand(listCmd)
 
 	listCmd.PersistentFlags().BoolVarP(&cmdInstalled, "installed", "i", false, "Show installed releases only")

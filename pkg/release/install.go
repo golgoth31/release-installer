@@ -7,11 +7,12 @@ import (
 	"os"
 	"strings"
 
+	"github.com/mitchellh/go-homedir"
+
 	logger "github.com/golgoth31/release-installer/pkg/log"
 	"github.com/golgoth31/release-installer/pkg/output"
 	"github.com/golgoth31/release-installer/pkg/reference"
 	"github.com/golgoth31/release-installer/pkg/utils"
-	"github.com/mitchellh/go-homedir"
 )
 
 var (
@@ -73,12 +74,40 @@ func (r *Release) IsInstalled() bool {
 	return true
 }
 
-// Install ...
+// Install downloads and installs the release binary.
 func (r *Release) Install(force bool) {
-	var (
-		err  error
-		link string
-	)
+	r.prepareInstallSpec()
+
+	values := r.renderInstallValues()
+	link := installLink(r.Rel.Spec.Path, values.binaryFile)
+	file := link + "_" + r.Rel.Spec.GetVersion()
+
+	if !r.IsInstalled() || force {
+		r.fetchAndPlace(&values, file)
+	} else {
+		out.Success("This version is already installed")
+	}
+
+	r.markDefaultIfMissing()
+	r.SaveConfig()
+
+	if r.Rel.Spec.GetDefault() {
+		r.activateDefault(file, link)
+	}
+}
+
+type installValues struct {
+	releaseURL       string
+	releaseFileName  string
+	checksumURL      string
+	checksumFileName string
+	binaryPath       string
+	binaryFile       string
+	releaseMode      string
+}
+
+func (r *Release) prepareInstallSpec() {
+	var err error
 
 	r.Rel.Spec.Arch, err = r.setRealValues("Arch")
 	if err != nil {
@@ -97,170 +126,130 @@ func (r *Release) Install(force bool) {
 	if err != nil {
 		logger.StdLog.Fatal().Err(err).Msg("")
 	}
+}
 
-	releaseURL, revertError := utils.TemplateStringRelease(referenceData.Ref.Spec.File.GetUrl(), &r.Rel)
-	if revertError != nil {
-		r.removeConfig(revertError)
+func (r *Release) renderInstallValues() installValues {
+	return installValues{
+		releaseURL:       r.templateOrRevert(referenceData.Ref.Spec.File.GetUrl()),
+		releaseFileName:  r.templateOrRevert(referenceData.Ref.Spec.File.GetSrc()),
+		checksumURL:      r.templateOrRevert(referenceData.Ref.Spec.Checksum.GetUrl()),
+		checksumFileName: r.templateOrRevert(referenceData.Ref.Spec.Checksum.GetFile()),
+		binaryPath:       r.templateOrRevert(referenceData.Ref.Spec.File.GetBinaryPath()),
+		binaryFile:       r.templateOrRevert(referenceData.Ref.Spec.File.GetBinary()),
+		releaseMode:      r.templateOrRevert(referenceData.Ref.Spec.File.GetMode()),
 	}
+}
 
-	releaseFileName, revertError := utils.TemplateStringRelease(referenceData.Ref.Spec.File.GetSrc(), &r.Rel)
-	if revertError != nil {
-		r.removeConfig(revertError)
-	}
-
-	checksumURL, revertError := utils.TemplateStringRelease(referenceData.Ref.Spec.Checksum.GetUrl(), &r.Rel)
-	if revertError != nil {
-		r.removeConfig(revertError)
-	}
-
-	checksumFileName, revertError := utils.TemplateStringRelease(referenceData.Ref.Spec.Checksum.GetFile(), &r.Rel)
-	if revertError != nil {
-		r.removeConfig(revertError)
-	}
-
-	binaryPath, revertError := utils.TemplateStringRelease(referenceData.Ref.Spec.File.GetBinaryPath(), &r.Rel)
-	if revertError != nil {
-		r.removeConfig(revertError)
-	}
-
-	binaryFile, revertError := utils.TemplateStringRelease(referenceData.Ref.Spec.File.GetBinary(), &r.Rel)
-	if revertError != nil {
-		r.removeConfig(revertError)
-	}
-
-	releaseMode, revertError := utils.TemplateStringRelease(referenceData.Ref.Spec.File.GetMode(), &r.Rel)
-	if revertError != nil {
-		r.removeConfig(revertError)
-	}
-
-	if referenceData.Ref.Spec.File.GetLink() == "" {
-		link = r.Rel.Spec.Path + "/" + binaryFile
-	} else {
-		link = r.Rel.Spec.Path + "/" + referenceData.Ref.Spec.File.GetLink()
-	}
-
-	file := link + "_" + r.Rel.Spec.GetVersion()
-
-	if !r.IsInstalled() || force {
-		var srcFile string
-
-		switch releaseMode {
-		case "file":
-			srcFile = releaseFileName
-		case "archive", "pkg":
-			srcFile = binaryFile
-		default:
-			r.removeConfig(fmt.Errorf("%w", errUnknownMode))
-		}
-
-		downURL := fmt.Sprintf(
-			"%s/%s",
-			releaseURL,
-			releaseFileName,
-		)
-		getterDownURL := downURL
-
-		out.StepTitle("Release files", 2)
-
-		if referenceData.Ref.Spec.Checksum.GetCheck() {
-			getterDownURL = fmt.Sprintf(
-				"%s?checksum=file:%s/%s",
-				downURL,
-				checksumURL,
-				checksumFileName,
-			)
-
-			out.Info(
-				fmt.Sprintf(
-					"Checksum file: %s/%s",
-					checksumURL,
-					checksumFileName,
-				),
-			)
-		}
-
-		out.Info(fmt.Sprintf("Archive file:  %s", downURL))
-
-		out.StepTitle("Downloading files", 2)
-
-		if errDownload := utils.Download(
-			getterDownURL,
-			"/tmp",
-			true,
-		); errDownload != nil {
-			r.removeConfig(errDownload)
-		}
-
-		if releaseMode == "pkg" {
-			pkgPath := fmt.Sprintf("/tmp/%s", releaseFileName)
-			extractedPath := fmt.Sprintf("/tmp/%s/%s", binaryPath, binaryFile)
-			if errExtract := utils.ExtractPkgFile(pkgPath, binaryFile, extractedPath); errExtract != nil {
-				r.removeConfig(errExtract)
-			}
-			_ = os.Remove(pkgPath)
-		}
-
-		// Move binary file to requested path
-		if err = utils.MoveFile(
-			fmt.Sprintf("/tmp/%s/%s", binaryPath, srcFile),
-			file,
-			dirPerms,
-		); err != nil {
-			r.removeConfig(err)
-		}
-
-		out.JumpLine()
-		out.Info(
-			fmt.Sprintf(
-				"File saved as: %s",
-				file,
-			),
-		)
-	} else {
-		out.Success("This version is already installed")
-	}
-
-	_, err = r.GetDefault()
+func (r *Release) templateOrRevert(raw string) string {
+	value, err := utils.TemplateStringRelease(raw, &r.Rel)
 	if err != nil {
+		r.removeConfig(err)
+	}
+
+	return value
+}
+
+func installLink(installPath, binaryFile string) string {
+	if referenceData.Ref.Spec.File.GetLink() == "" {
+		return installPath + "/" + binaryFile
+	}
+
+	return installPath + "/" + referenceData.Ref.Spec.File.GetLink()
+}
+
+func (r *Release) fetchAndPlace(values *installValues, dest string) {
+	srcFile := r.sourceFileName(values)
+	r.downloadRelease(values)
+
+	if values.releaseMode == "pkg" {
+		r.extractPkgBinary(values)
+	}
+
+	if err := utils.MoveFile(
+		fmt.Sprintf("/tmp/%s/%s", values.binaryPath, srcFile),
+		dest,
+		dirPerms,
+	); err != nil {
+		r.removeConfig(err)
+	}
+
+	out.JumpLine()
+	out.Info(fmt.Sprintf("File saved as: %s", dest))
+}
+
+func (r *Release) sourceFileName(values *installValues) string {
+	switch values.releaseMode {
+	case "file":
+		return values.releaseFileName
+	case "archive", "pkg":
+		return values.binaryFile
+	default:
+		r.removeConfig(fmt.Errorf("%w", errUnknownMode))
+
+		return ""
+	}
+}
+
+func (r *Release) downloadRelease(values *installValues) {
+	downURL := fmt.Sprintf("%s/%s", values.releaseURL, values.releaseFileName)
+	getterDownURL := downURL
+
+	out.StepTitle("Release files", 2)
+
+	if referenceData.Ref.Spec.Checksum.GetCheck() {
+		getterDownURL = fmt.Sprintf(
+			"%s?checksum=file:%s/%s",
+			downURL,
+			values.checksumURL,
+			values.checksumFileName,
+		)
+
+		out.Info(fmt.Sprintf("Checksum file: %s/%s", values.checksumURL, values.checksumFileName))
+	}
+
+	out.Info(fmt.Sprintf("Archive file:  %s", downURL))
+	out.StepTitle("Downloading files", 2)
+
+	if errDownload := utils.Download(getterDownURL, "/tmp", true); errDownload != nil {
+		r.removeConfig(errDownload)
+	}
+}
+
+func (r *Release) extractPkgBinary(values *installValues) {
+	pkgPath := fmt.Sprintf("/tmp/%s", values.releaseFileName)
+	extractedPath := fmt.Sprintf("/tmp/%s/%s", values.binaryPath, values.binaryFile)
+
+	if errExtract := utils.ExtractPkgFile(pkgPath, values.binaryFile, extractedPath); errExtract != nil {
+		r.removeConfig(errExtract)
+	}
+
+	_ = os.Remove(pkgPath)
+}
+
+func (r *Release) markDefaultIfMissing() {
+	if _, err := r.GetDefault(); err != nil {
 		logger.StdLog.Debug().Msgf("No default for release: %s\n", r.Rel.Metadata.GetName())
 		r.Rel.Spec.Default = true
-		// This should be done only if the current version is declared as default
-		// } else {
-		// 	if defaultVer != r.Rel.Spec.Version {
-		// 		curDefInst := NewInstall(i.Metadata.Release)
-		// 		curDefInst.Spec.Version = defaultVer
-		// 		curDefInst.Get()
-		// 		curDefInst.Spec.Default = false
-		// 		curDefInst.SaveConfig()
-		// 	}
+	}
+}
+
+func (r *Release) activateDefault(file, link string) {
+	out.JumpLine()
+	out.Info(fmt.Sprintf("Creating symlink: %s\n", link))
+
+	_, err := os.Stat(link)
+	if err == nil {
+		if err = os.Remove(link); err != nil {
+			logger.StdLog.Fatal().Err(err).Msg("Unable to remove symlink")
+		}
+	} else {
+		logger.StdLog.Debug().Msgf("file not found: %s\n", r.Rel.Metadata.GetName())
 	}
 
-	r.SaveConfig()
-
-	if r.Rel.Spec.GetDefault() {
-		out.JumpLine()
-		out.Info(
-			fmt.Sprintf(
-				"Creating symlink: %s\n",
-				link,
-			),
-		)
-
-		_, err := os.Stat(link)
-		if err == nil {
-			if err = os.Remove(link); err != nil {
-				logger.StdLog.Fatal().Err(err).Msg("Unable to remove symlink")
-			}
-		} else {
-			logger.StdLog.Debug().Msgf("file not found: %s\n", r.Rel.Metadata.GetName())
-		}
-
-		if err = os.Symlink(file, link); err != nil {
-			logger.StdLog.Fatal().Err(err).Msg("Unable to create symlink")
-		}
-
-		r.saveDefault()
-
-		out.Success("Done")
+	if err = os.Symlink(file, link); err != nil {
+		logger.StdLog.Fatal().Err(err).Msg("Unable to create symlink")
 	}
+
+	r.saveDefault()
+	out.Success("Done")
 }

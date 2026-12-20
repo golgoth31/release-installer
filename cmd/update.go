@@ -3,22 +3,25 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
+
+	"github.com/mitchellh/go-homedir"
+	"github.com/spf13/cobra"
 
 	"github.com/golgoth31/release-installer/configs"
 	logger "github.com/golgoth31/release-installer/pkg/log"
 	"github.com/golgoth31/release-installer/pkg/reference"
 	"github.com/golgoth31/release-installer/pkg/release"
 	"github.com/golgoth31/release-installer/pkg/utils"
-	"github.com/mitchellh/go-homedir"
-	"github.com/spf13/cobra"
 )
 
-var updateCmd = &cobra.Command{ //nolint:exhaustivestruct
+var updateCmd = &cobra.Command{
 	Use:   "update",
 	Short: "Update my binary and the releases definitions",
-	Run: func(cmd *cobra.Command, args []string) {
+	Run: func(_ *cobra.Command, _ []string) {
 		ref := reference.New(conf, "myself")
 		list := ref.ListVersions(1)
 
@@ -41,9 +44,7 @@ var updateCmd = &cobra.Command{ //nolint:exhaustivestruct
 				logger.StdLog.Fatal().Err(err).Msg("")
 			}
 
-			if err := syscall.Exec(fmt.Sprintf("%s/ri_%s", path, list[0]), os.Args, os.Environ()); err != nil {
-				logger.StdLog.Fatal().Err(err).Msgf("%s", fmt.Sprintf("%s/ri_%s", path, list[0]))
-			}
+			reexecUpdatedBinary(path, list[0])
 		} else {
 			out.StepTitle("No need to update ri binary", level1)
 		}
@@ -71,7 +72,7 @@ var updateCmd = &cobra.Command{ //nolint:exhaustivestruct
 	},
 }
 
-func init() {
+func registerUpdateCmd() {
 	rootCmd.AddCommand(updateCmd)
 
 	updateCmd.PersistentFlags().StringVarP(
@@ -83,4 +84,16 @@ func init() {
 	)
 
 	updateCmd.PersistentFlags().BoolVarP(&cmdForce, "force", "f", false, "Force update")
+}
+
+func reexecUpdatedBinary(installPath, version string) {
+	if version == "" || strings.Contains(version, "..") || strings.ContainsAny(version, `/\`) {
+		logger.StdLog.Fatal().Msg("invalid update version")
+	}
+
+	binPath := filepath.Join(installPath, "ri_"+version)
+	// Re-exec the ri binary that this process just installed.
+	if err := syscall.Exec(binPath, os.Args, os.Environ()); err != nil { //nolint:gosec // G204: path is the binary written by this updater
+		logger.StdLog.Fatal().Err(err).Msg(binPath)
+	}
 }

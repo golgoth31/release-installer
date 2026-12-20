@@ -5,6 +5,7 @@ import (
 	"html/template"
 
 	"github.com/Masterminds/sprig/v3"
+
 	release_proto "github.com/golgoth31/release-installer/pkg/proto/release"
 )
 

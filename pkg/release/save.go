@@ -5,8 +5,9 @@ import (
 	"fmt"
 	"os"
 
-	logger "github.com/golgoth31/release-installer/pkg/log"
 	"sigs.k8s.io/yaml"
+
+	logger "github.com/golgoth31/release-installer/pkg/log"
 )
 
 // SaveConfig saves configuration of installed release.

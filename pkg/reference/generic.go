@@ -13,7 +13,7 @@ import (
 
 // New is used to create a reference instance.
 func New(conf *config.Config, name string) *Reference {
-	ref := &Reference{} //nolint:exhaustivestruct
+	ref := &Reference{}
 
 	if name == "myself" {
 		ref.Ref = conf.SetMyself()
@@ -22,8 +22,8 @@ func New(conf *config.Config, name string) *Reference {
 	}
 
 	ref.File = fmt.Sprintf("%s/%s.yaml", conf.Reference.Path, name)
-	ref.Ref = reference_proto.Reference{ //nolint:exhaustivestruct
-		Metadata: &common_proto.Metadata{ //nolint:exhaustivestruct
+	ref.Ref = reference_proto.Reference{
+		Metadata: &common_proto.Metadata{
 			Name: name,
 		},
 	}
@@ -38,7 +38,7 @@ func New(conf *config.Config, name string) *Reference {
 func List(conf *config.Config) ([]string, error) {
 	var files []string
 
-	if err := filepath.Walk(conf.Reference.Path, func(path string, info os.FileInfo, err error) error {
+	if err := filepath.Walk(conf.Reference.Path, func(path string, info os.FileInfo, _ error) error {
 		if !info.IsDir() {
 			files = append(files, path)
 		}

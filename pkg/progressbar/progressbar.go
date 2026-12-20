@@ -10,6 +10,12 @@ import (
 	"github.com/charmbracelet/bubbles/progress"
 )
 
+const (
+	defaultBarWidth = 50
+	simpleBarWidth  = 30
+	percentScale    = 100
+)
+
 // New creates a new ProgressBar instance.
 func New() *ProgressBar {
 	return &ProgressBar{}
@@ -18,7 +24,7 @@ func New() *ProgressBar {
 // TrackProgress creates a progress tracker for file downloads.
 // This implements the getter.ProgressTracker interface.
 func (pb *ProgressBar) TrackProgress(
-	src string,
+	_ string,
 	currentSize,
 	totalSize int64,
 	stream io.ReadCloser,
@@ -29,7 +35,7 @@ func (pb *ProgressBar) TrackProgress(
 	// Create a progress model with proper settings
 	prog := progress.New(
 		progress.WithDefaultGradient(),
-		progress.WithWidth(50),
+		progress.WithWidth(defaultBarWidth),
 		progress.WithoutPercentage(),
 	)
 	// Initialize the progress bar
@@ -81,36 +87,14 @@ func (pr *ProgressReader) Close() error {
 
 // updateProgress renders the current progress.
 func (pr *ProgressReader) updateProgress() {
-	if pr.total <= 0 {
-		return
-	}
-
-	percent := float64(pr.current) / float64(pr.total)
-	pr.progress.SetPercent(percent)
-
-	// Create progress bar display - use simple bar for reliability
-	bar := createSimpleBar(percent, 50)
-
-	// Add file info
-	info := fmt.Sprintf(" %s", formatBytes(pr.current))
-	if pr.total > 0 {
-		info += fmt.Sprintf("/%s", formatBytes(pr.total))
-	}
-
-	// Add percentage
-	info += fmt.Sprintf(" (%.1f%%)", percent*100)
-
-	// Combine and display - ensure we have enough space and clear the line
-	display := fmt.Sprintf("\r\033[K%s%s", bar, info)
-	fmt.Print(display)
-	os.Stdout.Sync()
+	renderDownloadProgress(&pr.progress, pr.current, pr.total)
 }
 
 // NewWriter creates a progress writer for uploads or writes.
 func NewWriter(w io.Writer, total int64) *ProgressWriter {
 	prog := progress.New(
 		progress.WithDefaultGradient(),
-		progress.WithWidth(50),
+		progress.WithWidth(defaultBarWidth),
 		progress.WithoutPercentage(),
 	)
 	// Initialize the progress bar
@@ -159,26 +143,26 @@ func (pw *ProgressWriter) Close() error {
 
 // updateProgress renders the current progress for writer.
 func (pw *ProgressWriter) updateProgress() {
-	if pw.total <= 0 {
+	renderDownloadProgress(&pw.progress, pw.current, pw.total)
+}
+
+func renderDownloadProgress(prog *progress.Model, current, total int64) {
+	if total <= 0 {
 		return
 	}
 
-	percent := float64(pw.current) / float64(pw.total)
-	pw.progress.SetPercent(percent)
+	percent := float64(current) / float64(total)
+	prog.SetPercent(percent)
 
-	// Create progress bar display - use simple bar for reliability
-	bar := createSimpleBar(percent, 50)
+	bar := createSimpleBar(percent, defaultBarWidth)
 
-	// Add file info
-	info := fmt.Sprintf(" %s", formatBytes(pw.current))
-	if pw.total > 0 {
-		info += fmt.Sprintf("/%s", formatBytes(pw.total))
+	info := fmt.Sprintf(" %s", formatBytes(current))
+	if total > 0 {
+		info += fmt.Sprintf("/%s", formatBytes(total))
 	}
 
-	// Add percentage
-	info += fmt.Sprintf(" (%.1f%%)", percent*100)
+	info += fmt.Sprintf(" (%.1f%%)", percent*percentScale)
 
-	// Combine and display - ensure we have enough space and clear the line
 	display := fmt.Sprintf("\r\033[K%s%s", bar, info)
 	fmt.Print(display)
 	os.Stdout.Sync()
@@ -195,7 +179,6 @@ func createSimpleBar(percent float64, width int) string {
 	}
 
 	filled := int(float64(width) * percent)
-	// bar := strings.Repeat("█", filled) + strings.Repeat("░", width-filled)
 	bar := strings.Repeat("=", filled) + strings.Repeat("_", width-filled)
 	return fmt.Sprintf("[%s]", bar)
 }
@@ -228,13 +211,12 @@ func SimpleProgress(current, total int64, label string) {
 	}
 
 	percent := float64(current) / float64(total)
-	barWidth := 30
-	filled := int(float64(barWidth) * percent)
+	filled := int(float64(simpleBarWidth) * percent)
 
-	bar := strings.Repeat("=", filled) + strings.Repeat("_", barWidth-filled)
+	bar := strings.Repeat("=", filled) + strings.Repeat("_", simpleBarWidth-filled)
 
 	display := fmt.Sprintf("\r%s [%s] %.1f%% %s/%s",
-		label, bar, percent*100, formatBytes(current), formatBytes(total))
+		label, bar, percent*percentScale, formatBytes(current), formatBytes(total))
 
 	fmt.Print(display)
 	os.Stdout.Sync()

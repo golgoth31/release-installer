@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"strconv"
@@ -23,7 +24,7 @@ const (
 	odcTrailerName    = "TRAILER!!!"
 	gzipMagic1        = 0x1f
 	gzipMagic2        = 0x8b
-	pkgBinaryFileMode = 0o750
+	pkgBinaryFileMode = 0o600
 )
 
 var (
@@ -85,44 +86,14 @@ func ExtractPkgFile(pkgPath, fileName, destPath string) error {
 }
 
 func readPkgPayload(pkg []byte) ([]byte, error) {
-	if len(pkg) < xarHeaderMinSize {
-		return nil, fmt.Errorf("%w: truncated header", errInvalidPkg)
-	}
-
-	var header xarHeader
-	if err := binary.Read(bytes.NewReader(pkg[:xarHeaderMinSize]), binary.BigEndian, &header); err != nil {
-		return nil, fmt.Errorf("%w: %w", errInvalidPkg, err)
-	}
-
-	if string(header.Magic[:]) != xarMagic {
-		return nil, fmt.Errorf("%w: bad magic", errInvalidPkg)
-	}
-
-	headerSize := int(header.Size)
-	if headerSize < xarHeaderMinSize || len(pkg) < headerSize {
-		return nil, fmt.Errorf("%w: invalid header size", errInvalidPkg)
-	}
-
-	tocStart := headerSize
-	tocEnd := tocStart + int(header.TOCCompressedLen)
-	if tocEnd > len(pkg) {
-		return nil, fmt.Errorf("%w: truncated toc", errInvalidPkg)
-	}
-
-	tocReader, err := zlib.NewReader(bytes.NewReader(pkg[tocStart:tocEnd]))
+	headerSize, tocLen, err := parseXarHeader(pkg)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errInvalidPkg, err)
+		return nil, err
 	}
-	defer tocReader.Close()
 
-	tocBytes, err := io.ReadAll(tocReader)
+	doc, err := readXarTOC(pkg, headerSize, tocLen)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errInvalidPkg, err)
-	}
-
-	var doc xarDocument
-	if err = xml.Unmarshal(tocBytes, &doc); err != nil {
-		return nil, fmt.Errorf("%w: %w", errInvalidPkg, err)
+		return nil, err
 	}
 
 	payloadMeta := findXarFile(doc.TOC.Files, "Payload")
@@ -130,7 +101,7 @@ func readPkgPayload(pkg []byte) ([]byte, error) {
 		return nil, fmt.Errorf("%w: missing Payload", errInvalidPkg)
 	}
 
-	heapStart := headerSize + int(header.TOCCompressedLen)
+	heapStart := headerSize + tocLen
 	payloadStart := heapStart + int(payloadMeta.Data.Offset)
 	payloadEnd := payloadStart + int(payloadMeta.Data.Length)
 	if payloadStart < heapStart || payloadEnd > len(pkg) || payloadStart > payloadEnd {
@@ -138,6 +109,59 @@ func readPkgPayload(pkg []byte) ([]byte, error) {
 	}
 
 	return decodePayload(pkg[payloadStart:payloadEnd])
+}
+
+func parseXarHeader(pkg []byte) (headerSize, tocLen int, err error) {
+	var header xarHeader
+
+	if len(pkg) < xarHeaderMinSize {
+		return 0, 0, fmt.Errorf("%w: truncated header", errInvalidPkg)
+	}
+
+	if err = binary.Read(bytes.NewReader(pkg[:xarHeaderMinSize]), binary.BigEndian, &header); err != nil {
+		return 0, 0, fmt.Errorf("%w: %w", errInvalidPkg, err)
+	}
+
+	if string(header.Magic[:]) != xarMagic {
+		return 0, 0, fmt.Errorf("%w: bad magic", errInvalidPkg)
+	}
+
+	headerSize = int(header.Size)
+	if headerSize < xarHeaderMinSize || len(pkg) < headerSize {
+		return 0, 0, fmt.Errorf("%w: invalid header size", errInvalidPkg)
+	}
+
+	tocLen, err = uint64ToInt(header.TOCCompressedLen)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	if headerSize+tocLen > len(pkg) {
+		return 0, 0, fmt.Errorf("%w: truncated toc", errInvalidPkg)
+	}
+
+	return headerSize, tocLen, nil
+}
+
+func readXarTOC(pkg []byte, headerSize, tocLen int) (xarDocument, error) {
+	var doc xarDocument
+
+	tocReader, err := zlib.NewReader(bytes.NewReader(pkg[headerSize : headerSize+tocLen]))
+	if err != nil {
+		return doc, fmt.Errorf("%w: %w", errInvalidPkg, err)
+	}
+	defer tocReader.Close()
+
+	tocBytes, err := io.ReadAll(tocReader)
+	if err != nil {
+		return doc, fmt.Errorf("%w: %w", errInvalidPkg, err)
+	}
+
+	if err = xml.Unmarshal(tocBytes, &doc); err != nil {
+		return doc, fmt.Errorf("%w: %w", errInvalidPkg, err)
+	}
+
+	return doc, nil
 }
 
 func findXarFile(files []xarFile, name string) *xarFile {
@@ -222,6 +246,14 @@ func parseOctal(raw []byte) (int, error) {
 	value, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 8, 64)
 	if err != nil {
 		return 0, err
+	}
+
+	return int(value), nil
+}
+
+func uint64ToInt(value uint64) (int, error) {
+	if value > uint64(math.MaxInt) {
+		return 0, fmt.Errorf("%w: integer overflow", errInvalidPkg)
 	}
 
 	return int(value), nil
