@@ -6,7 +6,7 @@ require (
 	github.com/Masterminds/semver/v3 v3.5.0
 	github.com/Masterminds/sprig/v3 v3.3.0
 	github.com/charmbracelet/bubbles v0.21.1
-	github.com/charmbracelet/lipgloss v1.1.1
+	github.com/charmbracelet/lipgloss/v2 v2.1.1
 	github.com/google/go-github/v32 v32.1.0
 	github.com/hashicorp/go-getter v1.8.10
 	github.com/logrusorgru/aurora/v3 v3.0.0
