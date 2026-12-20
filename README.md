@@ -170,3 +170,13 @@ Global Flags:
       --config string   config file (default is $HOME/.release-installer/release-installer.yaml)
       --debug           debug
 ```
+
+## Releases
+
+Releases are automated with [release-please](https://github.com/googleapis/release-please) from [Conventional Commits](https://www.conventionalcommits.org/) on `master`:
+
+- `fix:` bumps the patch version
+- `feat:` bumps the minor version
+- `feat!:` or a `BREAKING CHANGE:` footer bumps the major version
+
+On each push to `master`, release-please opens or updates a release pull request that bumps the version and updates `CHANGELOG.md`. Merging that pull request creates the GitHub tag and release, then GoReleaser builds and uploads the `ri` binaries.

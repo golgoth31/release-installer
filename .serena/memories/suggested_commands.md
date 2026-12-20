@@ -9,6 +9,7 @@ From repo root:
 - Lint: `golangci-lint run` (Makefile `lint` target is commented out)
 - Proto: `make build_proto` (needs Docker)
 - Release snapshot locally: `goreleaser release --snapshot --clean` if goreleaser is installed
+- Releases: push to `master` runs release-please; merge the release PR to tag and let GoReleaser publish binaries. Config: `release-please-config.json`, `.release-please-manifest.json`.
 
 Darwin:
 
