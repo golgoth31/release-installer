@@ -98,43 +98,10 @@ func (r *Release) Install(force bool) {
 		logger.StdLog.Fatal().Err(err).Msg("")
 	}
 
-	releaseURL, revertError := utils.TemplateStringRelease(referenceData.Ref.Spec.File.GetUrl(), &r.Rel)
-	if revertError != nil {
-		r.removeConfig(revertError)
-	}
-
-	releaseFileName, revertError := utils.TemplateStringRelease(referenceData.Ref.Spec.File.GetSrc(), &r.Rel)
-	if revertError != nil {
-		r.removeConfig(revertError)
-	}
-
-	checksumURL, revertError := utils.TemplateStringRelease(referenceData.Ref.Spec.Checksum.GetUrl(), &r.Rel)
-	if revertError != nil {
-		r.removeConfig(revertError)
-	}
-
-	checksumFileName, revertError := utils.TemplateStringRelease(referenceData.Ref.Spec.Checksum.GetFile(), &r.Rel)
-	if revertError != nil {
-		r.removeConfig(revertError)
-	}
-
-	binaryPath, revertError := utils.TemplateStringRelease(referenceData.Ref.Spec.File.GetBinaryPath(), &r.Rel)
-	if revertError != nil {
-		r.removeConfig(revertError)
-	}
-
-	binaryFile, revertError := utils.TemplateStringRelease(referenceData.Ref.Spec.File.GetBinary(), &r.Rel)
-	if revertError != nil {
-		r.removeConfig(revertError)
-	}
-
-	releaseMode, revertError := utils.TemplateStringRelease(referenceData.Ref.Spec.File.GetMode(), &r.Rel)
-	if revertError != nil {
-		r.removeConfig(revertError)
-	}
+	files := r.templateFiles()
 
 	if referenceData.Ref.Spec.File.GetLink() == "" {
-		link = r.Rel.Spec.Path + "/" + binaryFile
+		link = r.Rel.Spec.Path + "/" + files.binary
 	} else {
 		link = r.Rel.Spec.Path + "/" + referenceData.Ref.Spec.File.GetLink()
 	}
@@ -142,70 +109,9 @@ func (r *Release) Install(force bool) {
 	file := link + "_" + r.Rel.Spec.GetVersion()
 
 	if !r.IsInstalled() || force {
-		var srcFile string
-
-		switch releaseMode {
-		case "file":
-			srcFile = releaseFileName
-		case "archive", "pkg":
-			srcFile = binaryFile
-		default:
-			r.removeConfig(fmt.Errorf("%w", errUnknownMode))
-		}
-
-		downURL := fmt.Sprintf(
-			"%s/%s",
-			releaseURL,
-			releaseFileName,
-		)
-		getterDownURL := downURL
-
-		out.StepTitle("Release files", 2)
-
-		if referenceData.Ref.Spec.Checksum.GetCheck() {
-			getterDownURL = fmt.Sprintf(
-				"%s?checksum=file:%s/%s",
-				downURL,
-				checksumURL,
-				checksumFileName,
-			)
-
-			out.Info(
-				fmt.Sprintf(
-					"Checksum file: %s/%s",
-					checksumURL,
-					checksumFileName,
-				),
-			)
-		}
-
-		out.Info(fmt.Sprintf("Archive file:  %s", downURL))
-
-		out.StepTitle("Downloading files", 2)
-
-		if errDownload := utils.Download(
-			getterDownURL,
-			"/tmp",
-			true,
-		); errDownload != nil {
-			r.removeConfig(errDownload)
-		}
-
-		if releaseMode == "pkg" {
-			pkgPath := fmt.Sprintf("/tmp/%s", releaseFileName)
-			extractedPath := fmt.Sprintf("/tmp/%s/%s", binaryPath, binaryFile)
-			if errExtract := utils.ExtractPkgFile(pkgPath, binaryFile, extractedPath); errExtract != nil {
-				r.removeConfig(errExtract)
-			}
-			_ = os.Remove(pkgPath)
-		}
-
-		// Move binary file to requested path
-		if err = utils.MoveFile(
-			fmt.Sprintf("/tmp/%s/%s", binaryPath, srcFile),
-			file,
-			dirPerms,
-		); err != nil {
+		// fetchBinary returns instead of exiting so that its deferred cleanup
+		// runs before removeConfig ends the process.
+		if err = fetchBinary(&files, file); err != nil {
 			r.removeConfig(err)
 		}
 
@@ -263,4 +169,84 @@ func (r *Release) Install(force bool) {
 
 		out.Success("Done")
 	}
+}
+
+// templateFiles renders the reference's file names for this release. A
+// template error removes the release config and exits.
+func (r *Release) templateFiles() releaseFiles {
+	spec := referenceData.Ref.Spec
+	render := func(input string) string {
+		value, err := utils.TemplateStringRelease(input, &r.Rel)
+		if err != nil {
+			r.removeConfig(err)
+		}
+
+		return value
+	}
+
+	return releaseFiles{
+		url:          render(spec.File.GetUrl()),
+		src:          render(spec.File.GetSrc()),
+		checksumURL:  render(spec.Checksum.GetUrl()),
+		checksumFile: render(spec.Checksum.GetFile()),
+		binaryPath:   render(spec.File.GetBinaryPath()),
+		binary:       render(spec.File.GetBinary()),
+		mode:         render(spec.File.GetMode()),
+	}
+}
+
+// fetchBinary downloads the release into a private temporary directory,
+// stages the binary according to the release mode and moves it to dst. The
+// temporary directory is always removed.
+func fetchBinary(files *releaseFiles, dst string) error {
+	mode, err := parseReleaseMode(files.mode)
+	if err != nil {
+		return err
+	}
+
+	workDir, err := os.MkdirTemp("", "release-installer-*")
+	if err != nil {
+		return fmt.Errorf("create download directory: %w", err)
+	}
+
+	defer func() {
+		if rmErr := os.RemoveAll(workDir); rmErr != nil {
+			logger.StdLog.Warn().Err(rmErr).Str("path", workDir).Msg("Unable to remove download directory")
+		}
+	}()
+
+	downURL := fmt.Sprintf("%s/%s", files.url, files.src)
+	getterDownURL := downURL
+
+	out.StepTitle("Release files", 2)
+
+	if referenceData.Ref.Spec.Checksum.GetCheck() {
+		getterDownURL = fmt.Sprintf(
+			"%s?checksum=file:%s/%s",
+			downURL,
+			files.checksumURL,
+			files.checksumFile,
+		)
+
+		out.Info(fmt.Sprintf("Checksum file: %s/%s", files.checksumURL, files.checksumFile))
+	}
+
+	out.Info(fmt.Sprintf("Archive file:  %s", downURL))
+
+	out.StepTitle("Downloading files", 2)
+
+	if err = utils.Download(getterDownURL, workDir, true); err != nil {
+		return fmt.Errorf("download %s: %w", downURL, err)
+	}
+
+	src, err := stageBinary(mode, workDir, files)
+	if err != nil {
+		return err
+	}
+
+	if err = utils.MoveFile(src, dst, dirPerms); err != nil {
+		return fmt.Errorf("move binary to %s: %w", dst, err)
+	}
+
+	return nil
 }
