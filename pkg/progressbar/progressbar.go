@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/bubbles/progress"
+	"charm.land/bubbles/v2/progress"
 )
 
 const (
@@ -34,12 +34,12 @@ func (pb *ProgressBar) TrackProgress(
 
 	// Create a progress model with proper settings
 	prog := progress.New(
-		progress.WithDefaultGradient(),
+		progress.WithDefaultBlend(),
 		progress.WithWidth(defaultBarWidth),
 		progress.WithoutPercentage(),
 	)
 	// Initialize the progress bar
-	prog.SetPercent(0.0)
+	_ = prog.SetPercent(0.0)
 
 	// Create a progress reader
 	pr := &ProgressReader{
@@ -93,12 +93,12 @@ func (pr *ProgressReader) updateProgress() {
 // NewWriter creates a progress writer for uploads or writes.
 func NewWriter(w io.Writer, total int64) *ProgressWriter {
 	prog := progress.New(
-		progress.WithDefaultGradient(),
+		progress.WithDefaultBlend(),
 		progress.WithWidth(defaultBarWidth),
 		progress.WithoutPercentage(),
 	)
 	// Initialize the progress bar
-	prog.SetPercent(0.0)
+	_ = prog.SetPercent(0.0)
 
 	return &ProgressWriter{
 		Writer:     w,
@@ -152,7 +152,7 @@ func renderDownloadProgress(prog *progress.Model, current, total int64) {
 	}
 
 	percent := float64(current) / float64(total)
-	prog.SetPercent(percent)
+	_ = prog.SetPercent(percent)
 
 	bar := createSimpleBar(percent, defaultBarWidth)
 

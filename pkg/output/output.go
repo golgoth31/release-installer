@@ -5,20 +5,20 @@ import (
 	"os"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 )
 
 // StepTitle prints a section title with the specified level.
 func (o *Output) StepTitle(str string, level int) {
 	indent := strings.Repeat("  ", level-1)
 	styled := o.styles.Section.Render(fmt.Sprintf("%s%s", indent, str))
-	fmt.Fprintln(os.Stdout, styled)
+	_, _ = lipgloss.Fprintln(os.Stdout, styled)
 }
 
 // SuccessTitle prints a success title.
 func (o *Output) SuccessTitle(str string) {
 	styled := o.styles.Success.Render(str)
-	fmt.Fprint(os.Stdout, styled)
+	_, _ = lipgloss.Fprint(os.Stdout, styled)
 }
 
 // JumpLine prints a newline.
@@ -35,35 +35,35 @@ func (o *Output) NoFormat(str string) {
 func (o *Output) Info(str string) {
 	prefix := o.styles.InfoPrefix.Render("»")
 	styled := o.styles.Info.Render(str)
-	fmt.Fprintf(os.Stdout, "%s %s\n", prefix, styled)
+	_, _ = lipgloss.Fprintf(os.Stdout, "%s %s\n", prefix, styled)
 }
 
 // Success prints a success message with a prefix.
 func (o *Output) Success(str string) {
 	prefix := o.styles.SuccessPrefix.Render("✓")
 	styled := o.styles.Success.Render(str)
-	fmt.Fprintf(os.Stdout, "%s %s\n", prefix, styled)
+	_, _ = lipgloss.Fprintf(os.Stdout, "%s %s\n", prefix, styled)
 }
 
 // SuccessString returns a formatted success string without printing.
 func (o *Output) SuccessString(str string) string {
 	prefix := o.styles.SuccessPrefix.Render("✓")
 	styled := o.styles.Success.Render(str)
-	return fmt.Sprintf("%s %s", prefix, styled)
+	return lipgloss.Sprintf("%s %s", prefix, styled)
 }
 
 // Warn prints a warning message with a prefix.
 func (o *Output) Warn(str string) {
 	prefix := o.styles.WarningPrefix.Render("⚠")
 	styled := o.styles.Warning.Render(str)
-	fmt.Fprintf(os.Stdout, "%s %s\n", prefix, styled)
+	_, _ = lipgloss.Fprintf(os.Stdout, "%s %s\n", prefix, styled)
 }
 
 // Error prints an error message with a prefix.
 func (o *Output) Error(str string) {
 	prefix := o.styles.Error.Render("✗")
 	styled := o.styles.Error.Render(str)
-	fmt.Fprintf(os.Stdout, "%s %s\n", prefix, styled)
+	_, _ = lipgloss.Fprintf(os.Stdout, "%s %s\n", prefix, styled)
 }
 
 // Fatal prints a fatal error message and exits.
