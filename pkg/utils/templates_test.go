@@ -7,6 +7,10 @@ import (
 	"github.com/golgoth31/release-installer/pkg/utils"
 )
 
+const hugoSrcTemplate = `{{ if eq .Os "windows" }}hugo_{{ trimPrefix "v" .Version }}_windows-{{ .Arch }}.zip` +
+	`{{ else if eq .Os "darwin" }}hugo_{{ trimPrefix "v" .Version }}_darwin-universal.pkg` +
+	`{{ else }}hugo_{{ trimPrefix "v" .Version }}_{{ .Os }}-{{ .Arch }}.tar.gz{{ end }}`
+
 func TestTemplateStringRelease_HugoDarwin_UsesPkgAsset(t *testing.T) {
 	rel := &release_proto.Release{
 		Spec: &release_proto.Spec{
@@ -17,7 +21,7 @@ func TestTemplateStringRelease_HugoDarwin_UsesPkgAsset(t *testing.T) {
 	}
 
 	src, err := utils.TemplateStringRelease(
-		`{{ if eq .Os "windows" }}hugo_{{ trimPrefix "v" .Version }}_windows-{{ .Arch }}.zip{{ else if eq .Os "darwin" }}hugo_{{ trimPrefix "v" .Version }}_darwin-universal.pkg{{ else }}hugo_{{ trimPrefix "v" .Version }}_{{ .Os }}-{{ .Arch }}.tar.gz{{ end }}`,
+		hugoSrcTemplate,
 		rel,
 	)
 	if err != nil {
@@ -46,7 +50,7 @@ func TestTemplateStringRelease_HugoLinux_UsesTarGzAsset(t *testing.T) {
 	}
 
 	src, err := utils.TemplateStringRelease(
-		`{{ if eq .Os "windows" }}hugo_{{ trimPrefix "v" .Version }}_windows-{{ .Arch }}.zip{{ else if eq .Os "darwin" }}hugo_{{ trimPrefix "v" .Version }}_darwin-universal.pkg{{ else }}hugo_{{ trimPrefix "v" .Version }}_{{ .Os }}-{{ .Arch }}.tar.gz{{ end }}`,
+		hugoSrcTemplate,
 		rel,
 	)
 	if err != nil {

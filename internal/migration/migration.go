@@ -6,12 +6,13 @@ import (
 	"path/filepath"
 
 	"github.com/Masterminds/semver/v3"
+	"sigs.k8s.io/yaml"
+
 	installv1 "github.com/golgoth31/release-installer/internal/migration/install/v1"
 	"github.com/golgoth31/release-installer/pkg/config"
 	logger "github.com/golgoth31/release-installer/pkg/log"
 	"github.com/golgoth31/release-installer/pkg/output"
 	"github.com/golgoth31/release-installer/pkg/release"
-	"sigs.k8s.io/yaml"
 )
 
 var out = output.New()
@@ -28,8 +29,7 @@ func Migrate(homedir, version string, conf *config.Config) error {
 		return err
 	}
 
-	switch sem.Major() {
-	case 1:
+	if sem.Major() == 1 {
 		out.StepTitle(fmt.Sprintf("Migration from %s", version), 1)
 
 		if err := os.Rename(homedir+"/releases", homedir+"/references"); err != nil {
@@ -42,7 +42,7 @@ func Migrate(homedir, version string, conf *config.Config) error {
 
 		var files []string
 
-		if err := filepath.Walk(homedir+"/releases", func(path string, info os.FileInfo, err error) error {
+		if err := filepath.Walk(homedir+"/releases", func(path string, info os.FileInfo, _ error) error {
 			if !info.IsDir() {
 				files = append(files, path)
 			}
@@ -55,7 +55,7 @@ func Migrate(homedir, version string, conf *config.Config) error {
 		for _, rel := range files {
 			var relFiles []string
 
-			if err := filepath.Walk(rel, func(path string, info os.FileInfo, err error) error {
+			if err := filepath.Walk(rel, func(path string, info os.FileInfo, _ error) error {
 				if !info.IsDir() && info.Name() != "default" {
 					relFiles = append(relFiles, path)
 				}

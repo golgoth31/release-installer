@@ -11,14 +11,14 @@ import (
 func New(conf *config.Config, name, version string) *Release {
 	referenceData = reference.New(conf, name)
 
-	rel := &Release{ //nolint:exhaustivestruct
+	rel := &Release{
 		Rel: release_proto.Release{
 			ApiVersion: conf.Release.APIVersion,
 			Kind:       conf.Release.Kind,
-			Metadata: &common_proto.Metadata{ //nolint:exhaustivestruct
+			Metadata: &common_proto.Metadata{
 				Name: name,
 			},
-			Spec: &release_proto.Spec{ //nolint:exhaustivestruct
+			Spec: &release_proto.Spec{
 				Version: version,
 				Binary:  referenceData.Ref.Spec.File.GetBinary(),
 			},

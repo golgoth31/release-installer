@@ -6,10 +6,11 @@ import (
 	"path/filepath"
 	"strings"
 
+	"google.golang.org/protobuf/encoding/protojson"
+
 	"github.com/golgoth31/release-installer/pkg/config"
 	logger "github.com/golgoth31/release-installer/pkg/log"
 	"github.com/golgoth31/release-installer/pkg/utils"
-	"google.golang.org/protobuf/encoding/protojson"
 )
 
 // Paths returns various path.
@@ -75,7 +76,7 @@ func (r *Release) List() ([]string, error) {
 		return []string{}, fmt.Errorf("release not installed")
 	}
 
-	if err := filepath.Walk(r.InstallDir, func(path string, info os.FileInfo, err error) error {
+	if err := filepath.Walk(r.InstallDir, func(_ string, info os.FileInfo, _ error) error {
 		if !info.IsDir() && info.Name() != "default" {
 			version := strings.Split(info.Name(), ".yaml")
 			logger.StdLog.Debug().Msg(version[0])

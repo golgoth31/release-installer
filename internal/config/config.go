@@ -4,8 +4,9 @@ package config
 import (
 	"fmt"
 
-	"github.com/golgoth31/release-installer/pkg/config"
 	"github.com/spf13/viper"
+
+	"github.com/golgoth31/release-installer/pkg/config"
 )
 
 // Load loads config data from viper.

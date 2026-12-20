@@ -18,15 +18,16 @@ package cmd
 import (
 	"fmt"
 
-	"github.com/golgoth31/release-installer/configs"
 	"github.com/spf13/cobra"
+
+	"github.com/golgoth31/release-installer/configs"
 )
 
 // versionCmd represents the couchdb command.
-var versionCmd = &cobra.Command{ //nolint:exhaustivestruct
+var versionCmd = &cobra.Command{
 	Use:   "version",
 	Short: "Show the ri version",
-	Run: func(cmd *cobra.Command, args []string) {
+	Run: func(_ *cobra.Command, _ []string) {
 		out.NoFormat(
 			fmt.Sprintf(
 				"Version: %v\nBuild date: %v\nBuild by: %s\n",
@@ -38,6 +39,6 @@ var versionCmd = &cobra.Command{ //nolint:exhaustivestruct
 	},
 }
 
-func init() {
+func registerVersionCmd() {
 	rootCmd.AddCommand(versionCmd)
 }

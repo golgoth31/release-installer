@@ -73,10 +73,15 @@ func (o *Output) Fatal(str string) {
 }
 
 // WithStyle applies a custom style to the output.
-func (o *Output) WithStyle(style lipgloss.Style) *Output {
+func (o *Output) WithStyle(style *lipgloss.Style) *Output {
+	section := o.styles.Section
+	if style != nil {
+		section = *style
+	}
+
 	return &Output{
 		styles: &Styles{
-			Section:       style,
+			Section:       section,
 			Success:       o.styles.Success,
 			Info:          o.styles.Info,
 			Warning:       o.styles.Warning,

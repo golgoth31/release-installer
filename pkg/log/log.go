@@ -51,7 +51,7 @@ func InfoStatus() string {
 
 // Initialize logger.
 func Initialize() {
-	stdOutput := zerolog.ConsoleWriter{Out: os.Stdout} //nolint:exhaustivestruct
+	stdOutput := zerolog.ConsoleWriter{Out: os.Stdout}
 	stdOutput.FormatLevel = func(i any) string {
 		var level string
 
@@ -70,25 +70,25 @@ func Initialize() {
 
 		return level
 	}
-	stdOutput.FormatTimestamp = func(i any) string {
+	stdOutput.FormatTimestamp = func(_ any) string {
 		return ""
 	}
 	StdLog = zerolog.New(stdOutput)
 
-	stepOutput := zerolog.ConsoleWriter{Out: os.Stdout} //nolint:exhaustivestruct
-	stepOutput.FormatLevel = func(i any) string {
+	stepOutput := zerolog.ConsoleWriter{Out: os.Stdout}
+	stepOutput.FormatLevel = func(_ any) string {
 		return ""
 	}
-	stepOutput.FormatTimestamp = func(i any) string {
+	stepOutput.FormatTimestamp = func(_ any) string {
 		return ""
 	}
 	StepLog = zerolog.New(stepOutput)
 
-	successOutput := zerolog.ConsoleWriter{Out: os.Stdout} //nolint:exhaustivestruct
-	successOutput.FormatLevel = func(i any) string {
+	successOutput := zerolog.ConsoleWriter{Out: os.Stdout}
+	successOutput.FormatLevel = func(_ any) string {
 		return OkStatus()
 	}
-	successOutput.FormatTimestamp = func(i any) string {
+	successOutput.FormatTimestamp = func(_ any) string {
 		return ""
 	}
 	SuccessLog = zerolog.New(successOutput)

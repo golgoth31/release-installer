@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-func TestSimpleProgress(t *testing.T) {
+func TestSimpleProgress(_ *testing.T) {
 	// Test the SimpleProgress function
 	SimpleProgress(50, 100, "Test")
 	time.Sleep(100 * time.Millisecond)
@@ -21,10 +21,10 @@ func TestCreateSimpleBar(t *testing.T) {
 		width    int
 		expected string
 	}{
-		{0.0, 10, "[░░░░░░░░░░]"},
-		{0.5, 10, "[█████░░░░░]"},
-		{1.0, 10, "[██████████]"},
-		{0.25, 4, "[█░░░]"},
+		{0.0, 10, "[__________]"},
+		{0.5, 10, "[=====_____]"},
+		{1.0, 10, "[==========]"},
+		{0.25, 4, "[=___]"},
 	}
 
 	for _, test := range tests {

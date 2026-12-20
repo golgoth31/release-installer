@@ -4,16 +4,17 @@ import (
 	"fmt"
 	"os"
 
-	logger "github.com/golgoth31/release-installer/pkg/log"
-	"github.com/golgoth31/release-installer/pkg/utils"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
+
+	logger "github.com/golgoth31/release-installer/pkg/log"
+	"github.com/golgoth31/release-installer/pkg/utils"
 )
 
-var initCmd = &cobra.Command{ //nolint:exhaustivestruct
+var initCmd = &cobra.Command{
 	Use:   "init",
 	Short: "Initialize release-installer",
-	Run: func(cmd *cobra.Command, args []string) {
+	Run: func(_ *cobra.Command, _ []string) {
 		out.StepTitle("Initializing release-installer", level1)
 		out.StepTitle("Create Directory", level2)
 
@@ -42,6 +43,6 @@ var initCmd = &cobra.Command{ //nolint:exhaustivestruct
 	},
 }
 
-func init() {
+func registerInitCmd() {
 	rootCmd.AddCommand(initCmd)
 }

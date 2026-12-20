@@ -5,8 +5,9 @@ import (
 	"io"
 	"os"
 
-	logger "github.com/golgoth31/release-installer/pkg/log"
 	"sigs.k8s.io/yaml"
+
+	logger "github.com/golgoth31/release-installer/pkg/log"
 )
 
 // Load loads yaml file and convert it to json

@@ -6,6 +6,11 @@ import (
 	"os"
 	"strings"
 
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
+	"github.com/spf13/cobra"
+	"github.com/spf13/viper"
+
 	"github.com/golgoth31/release-installer/configs"
 	internalConfig "github.com/golgoth31/release-installer/internal/config"
 	defaultConfig "github.com/golgoth31/release-installer/internal/default"
@@ -13,10 +18,6 @@ import (
 	"github.com/golgoth31/release-installer/pkg/config"
 	logger "github.com/golgoth31/release-installer/pkg/log"
 	"github.com/golgoth31/release-installer/pkg/output"
-	"github.com/rs/zerolog"
-	"github.com/rs/zerolog/log"
-	"github.com/spf13/cobra"
-	"github.com/spf13/viper"
 )
 
 var (
@@ -26,10 +27,10 @@ var (
 	cmdVersion string
 	cmdForce   bool
 	cmdPath    string
-	rootCmd    = &cobra.Command{ //nolint:exhaustivestruct
+	rootCmd    = &cobra.Command{
 		Use:   "ri [command]",
 		Short: "A tool to download and install binaries",
-		Run:   func(cmd *cobra.Command, args []string) {},
+		Run:   func(_ *cobra.Command, _ []string) {},
 	}
 )
 
@@ -41,12 +42,20 @@ const (
 
 // Execute executes the root command.
 func Execute() {
+	registerRoot()
+	registerInitCmd()
+	registerInstallCmd()
+	registerListCmd()
+	registerUpdateCmd()
+	registerCleanCmd()
+	registerVersionCmd()
+
 	if err := rootCmd.Execute(); err != nil {
 		os.Exit(1)
 	}
 }
 
-func init() {
+func registerRoot() {
 	cobra.OnInitialize(initConfig)
 
 	rootCmd.PersistentFlags().StringVar(
