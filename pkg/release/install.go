@@ -128,6 +128,11 @@ func (r *Release) Install(force bool) {
 		r.removeConfig(revertError)
 	}
 
+	releaseMode, revertError := utils.TemplateStringRelease(referenceData.Ref.Spec.File.GetMode(), &r.Rel)
+	if revertError != nil {
+		r.removeConfig(revertError)
+	}
+
 	if referenceData.Ref.Spec.File.GetLink() == "" {
 		link = r.Rel.Spec.Path + "/" + binaryFile
 	} else {
@@ -139,10 +144,10 @@ func (r *Release) Install(force bool) {
 	if !r.IsInstalled() || force {
 		var srcFile string
 
-		switch referenceData.Ref.Spec.File.GetMode() {
+		switch releaseMode {
 		case "file":
 			srcFile = releaseFileName
-		case "archive":
+		case "archive", "pkg":
 			srcFile = binaryFile
 		default:
 			r.removeConfig(fmt.Errorf("%w", errUnknownMode))
@@ -184,6 +189,15 @@ func (r *Release) Install(force bool) {
 			true,
 		); errDownload != nil {
 			r.removeConfig(errDownload)
+		}
+
+		if releaseMode == "pkg" {
+			pkgPath := fmt.Sprintf("/tmp/%s", releaseFileName)
+			extractedPath := fmt.Sprintf("/tmp/%s/%s", binaryPath, binaryFile)
+			if errExtract := utils.ExtractPkgFile(pkgPath, binaryFile, extractedPath); errExtract != nil {
+				r.removeConfig(errExtract)
+			}
+			_ = os.Remove(pkgPath)
 		}
 
 		// Move binary file to requested path
