@@ -14,6 +14,7 @@ CLI `ri` (module `github.com/golgoth31/release-installer`): download/install Git
 - `pkg/utils`, `pkg/output`, `pkg/log`, `pkg/progressbar`: IO, CLI rendering, zerolog, download progress.
 - `configs/`: ldflags version vars (`Version`, `Date`, `BuiltBy`).
 - Definitions repo (external): `https://github.com/golgoth31/release-installer-definitions`.
+- Releases: release-please on `master` (`.github/workflows/release.yml`) opens a release PR; merging it tags `vX.Y.Z` and GoReleaser attaches binaries. Version still comes from the git tag via ldflags.
 
 ## Invariants
 

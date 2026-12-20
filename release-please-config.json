@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "bootstrap-sha": "9bfd6b9a3dcbd98bbbd2e6e776f48ce5a91a91b3",
+  "include-component-in-tag": false,
+  "include-v-in-tag": true,
+  "packages": {
+    ".": {
+      "release-type": "go",
+      "package-name": "release-installer",
+      "changelog-path": "CHANGELOG.md"
+    }
+  }
+}
