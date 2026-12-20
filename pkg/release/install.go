@@ -204,6 +204,11 @@ func fetchBinary(files *releaseFiles, dst string) error {
 		return err
 	}
 
+	// Checked before downloading, so a bad reference fails fast.
+	if err = files.checkPaths(); err != nil {
+		return err
+	}
+
 	workDir, err := os.MkdirTemp("", "release-installer-*")
 	if err != nil {
 		return fmt.Errorf("create download directory: %w", err)

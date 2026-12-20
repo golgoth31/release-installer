@@ -150,8 +150,8 @@ func DataFile(name string, offset, length int64, encoding string) string {
 	)
 }
 
-// DirFile returns a TOC <file> element of type directory holding children.
-func DirFile(name string, children ...string) string {
+// dirFile returns a TOC <file> element of type directory holding children.
+func dirFile(name string, children ...string) string {
 	return fmt.Sprintf(`<file><name>%s</name><type>directory</type>%s</file>`, name, strings.Join(children, ""))
 }
 
@@ -187,7 +187,7 @@ func DistributionPackage(tb testing.TB, payloads ...[]byte) []byte {
 	)
 
 	for i, payload := range payloads {
-		files = append(files, DirFile(
+		files = append(files, dirFile(
 			"component"+strconv.Itoa(i)+".pkg",
 			DataFile("Payload", int64(heap.Len()), int64(len(payload)), "application/octet-stream"),
 		))

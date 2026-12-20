@@ -79,6 +79,7 @@ var (
 
 // xarHeader is the fixed start of a XAR file. Size is the full header length,
 // which may exceed the fixed part; the compressed TOC starts at offset Size.
+// Unread fields are kept so binary.Size and binary.Read match the layout.
 type xarHeader struct {
 	Magic               [4]byte
 	Size                uint16
@@ -427,15 +428,9 @@ func writeCpioData(archive io.Reader, size int64, destPath string) error {
 	}
 
 	if err != nil {
-		return errors.Join(err, removeIfExists(destPath))
-	}
+		_ = os.Remove(destPath) // best effort: a partial binary is useless
 
-	return nil
-}
-
-func removeIfExists(name string) error {
-	if err := os.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("remove partial file: %w", err)
+		return err
 	}
 
 	return nil
@@ -463,9 +458,6 @@ func (c *cappedReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// closeQuietly closes readers whose Close error carries no information:
-// read-only files and decompressors whose data was already checked or was
-// deliberately not read to the end.
 // parseOctal parses an odc header field. Fields are unsigned, so a sign is
 // rejected; padding spaces and NULs are trimmed.
 func parseOctal(field string, raw []byte) (int64, error) {

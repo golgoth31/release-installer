@@ -115,7 +115,7 @@ func TestStageBinary_PkgMode_InvalidPackage_ReturnsError(t *testing.T) {
 	}
 }
 
-func TestStageBinary_UnsafePaths_ReturnError(t *testing.T) {
+func TestCheckPaths_UnsafePaths_ReturnError(t *testing.T) {
 	tests := map[string]*releaseFiles{
 		"src escapes":         {src: "../hugo.pkg", binary: "hugo"},
 		"binary path escapes": {src: "hugo.pkg", binaryPath: "../../etc", binary: "hugo"},
@@ -124,10 +124,17 @@ func TestStageBinary_UnsafePaths_ReturnError(t *testing.T) {
 
 	for name, files := range tests {
 		t.Run(name, func(t *testing.T) {
-			if _, err := stageBinary(modeArchive, t.TempDir(), files); !errors.Is(err, errUnsafePath) {
-				t.Fatalf("stageBinary() error = %v, want errUnsafePath", err)
+			if err := files.checkPaths(); !errors.Is(err, errUnsafePath) {
+				t.Fatalf("checkPaths() error = %v, want errUnsafePath", err)
 			}
 		})
+	}
+}
+
+func TestCheckPaths_LocalPaths_ReturnNil(t *testing.T) {
+	files := &releaseFiles{src: "hugo.pkg", binaryPath: "usr/local/bin", binary: "hugo"}
+	if err := files.checkPaths(); err != nil {
+		t.Fatalf("checkPaths() error = %v, want nil", err)
 	}
 }
 

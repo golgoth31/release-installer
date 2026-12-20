@@ -47,15 +47,21 @@ type releaseFiles struct {
 	mode         string
 }
 
-// stageBinary prepares the binary inside workDir, where the release file was
-// downloaded (and unpacked, in archive mode), and returns its path.
-func stageBinary(mode releaseMode, workDir string, files *releaseFiles) (string, error) {
+// checkPaths rejects templated names that would escape the download directory.
+func (files *releaseFiles) checkPaths() error {
 	for _, name := range []string{files.src, files.binaryPath, files.binary} {
 		if name != "" && !filepath.IsLocal(name) {
-			return "", fmt.Errorf("%w: %q", errUnsafePath, name)
+			return fmt.Errorf("%w: %q", errUnsafePath, name)
 		}
 	}
 
+	return nil
+}
+
+// stageBinary prepares the binary inside workDir, where the release file was
+// downloaded (and unpacked, in archive mode), and returns its path. files
+// must have passed checkPaths.
+func stageBinary(mode releaseMode, workDir string, files *releaseFiles) (string, error) {
 	switch mode {
 	case modeFile:
 		return filepath.Join(workDir, files.binaryPath, files.src), nil
