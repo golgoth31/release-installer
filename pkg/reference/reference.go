@@ -5,7 +5,7 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/google/go-github/v32/github"
+	"github.com/google/go-github/v93/github"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	logger "github.com/golgoth31/release-installer/pkg/log"
@@ -31,7 +31,10 @@ func (r *Reference) Load() error {
 // ListVersions string list.
 func (r *Reference) ListVersions(num int) []string {
 	ctx := context.Background()
-	client := github.NewClient(nil)
+	client, err := github.NewClient()
+	if err != nil {
+		logger.StdLog.Fatal().Err(err).Msg("Unable to create GitHub client")
+	}
 	opts := &github.ListOptions{
 		Page:    1,
 		PerPage: num,
