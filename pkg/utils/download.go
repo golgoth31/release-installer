@@ -4,7 +4,7 @@ import (
 	"context"
 	"os"
 
-	"github.com/hashicorp/go-getter"
+	"github.com/hashicorp/go-getter/v2"
 
 	"github.com/golgoth31/release-installer/pkg/progressbar"
 )
@@ -21,18 +21,19 @@ func Download(src, dst string, progress bool) error {
 		return err
 	}
 
-	opts := []getter.ClientOption{}
-	if progress {
-		opts = append(opts, getter.WithProgress(defaultProgressBar))
-	}
-	client := &getter.Client{
-		Ctx:     ctx,
+	req := &getter.Request{
 		Src:     src,
 		Dst:     dst,
 		Pwd:     pwd,
-		Mode:    getter.ClientModeAny,
-		Options: opts,
+		GetMode: getter.ModeAny,
+	}
+	if progress {
+		req.ProgressListener = defaultProgressBar
 	}
 
-	return client.Get()
+	client := &getter.Client{}
+
+	_, err = client.Get(ctx, req)
+
+	return err
 }
