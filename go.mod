@@ -1,6 +1,6 @@
 module github.com/golgoth31/release-installer
 
-go 1.26.7
+go 1.26.10
 
 require (
 	charm.land/bubbles/v2 v2.2.2
@@ -9,6 +9,7 @@ require (
 	github.com/Masterminds/sprig/v3 v3.3.0
 	github.com/google/go-github/v32 v32.1.0
 	github.com/hashicorp/go-getter v1.8.10
+	github.com/hashicorp/go-getter/v2 v2.2.6
 	github.com/logrusorgru/aurora/v3 v3.0.0
 	github.com/mitchellh/go-homedir v1.1.0
 	github.com/onsi/ginkgo/v2 v2.39.1
