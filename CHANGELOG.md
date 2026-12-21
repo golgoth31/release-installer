@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.2.1](https://github.com/golgoth31/release-installer/compare/v2.2.0...v2.2.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **deps:** update module github.com/charmbracelet/lipgloss to v1.1.1 ([#87](https://github.com/golgoth31/release-installer/issues/87)) ([0550592](https://github.com/golgoth31/release-installer/commit/05505925f1de96cd7d237d174adb1e495e896fd3))
+* **deps:** update module go.opentelemetry.io/otel/sdk to v1.47.0 [security] ([#81](https://github.com/golgoth31/release-installer/issues/81)) ([fc53246](https://github.com/golgoth31/release-installer/commit/fc532465aa6340d548c7377c18ef881c39001dff))
+* **deps:** upgrade bubbles and lipgloss to v2 ([#89](https://github.com/golgoth31/release-installer/issues/89)) ([6647566](https://github.com/golgoth31/release-installer/commit/66475661dd13f8a7bd65efa28967defc8f6b08b1)), refs [#75](https://github.com/golgoth31/release-installer/issues/75) [#76](https://github.com/golgoth31/release-installer/issues/76)
+* **deps:** upgrade go-github, aurora and go-getter ([#90](https://github.com/golgoth31/release-installer/issues/90)) ([b31fe80](https://github.com/golgoth31/release-installer/commit/b31fe8041d5b20abb50cf832800d35647a80e19b))
+
 ## [2.2.0](https://github.com/golgoth31/release-installer/compare/v2.1.4...v2.2.0) (2026-12-20)
 
 
