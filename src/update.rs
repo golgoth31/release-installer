@@ -1,11 +1,14 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
+use clap::Parser;
+
 use crate::build_info::BUILD;
+use crate::cli::{Cli, Commands};
 use crate::config::Config;
 use crate::definitions::{load_installed, load_reference, myself_reference};
 use crate::install::{InstallOptions, install};
@@ -87,34 +90,74 @@ where
     update_definitions(client, config).await
 }
 
-pub fn reexec_args(args: &[OsString]) -> Vec<OsString> {
+// Use the CLI's own Clap definition so short-option values keep their meaning.
+#[derive(Debug, PartialEq, Eq)]
+struct UpdateSemantics {
+    force: bool,
+    path: PathBuf,
+    config: Option<PathBuf>,
+    debug: bool,
+}
+
+fn update_semantics(args: &[OsString]) -> Option<UpdateSemantics> {
+    let cli = Cli::try_parse_from(args).ok()?;
+    let Commands::Update(update) = cli.command else {
+        return None;
+    };
+    Some(UpdateSemantics {
+        force: update.force,
+        path: update.path,
+        config: cli.config,
+        debug: cli.debug,
+    })
+}
+
+fn remove_exact_force(args: &[OsString]) -> Vec<OsString> {
     args.iter()
-        .filter_map(|arg| {
-            let bytes = arg.as_os_str().as_bytes();
-            if bytes == b"--force" {
-                return None;
-            }
-            // Accept the requested clustered spelling while leaving attached
-            // path values such as -p/tmp/foo untouched.
-            if bytes == b"-pf" {
-                return Some(OsString::from("-p"));
-            }
-            if bytes.starts_with(b"-f") && !bytes.starts_with(b"--") {
-                let mut index = 1;
-                while index < bytes.len() && bytes[index] == b'f' {
-                    index += 1;
-                }
-                if index == bytes.len() {
-                    return None;
-                }
-                let mut filtered = Vec::with_capacity(bytes.len() - index + 1);
-                filtered.push(b'-');
-                filtered.extend_from_slice(&bytes[index..]);
-                return Some(OsString::from_vec(filtered));
-            }
-            Some(arg.clone())
-        })
+        .filter(|arg| arg.as_os_str() != "--force" && arg.as_os_str() != "-f")
+        .cloned()
         .collect()
+}
+
+// Rebuild force-bearing clusters from parsed values rather than editing bytes:
+// in Clap, the remainder after -p is an attached path value, not more flags.
+fn canonical_update_args(args: &[OsString], semantics: &UpdateSemantics) -> Vec<OsString> {
+    let mut filtered = Vec::new();
+    if let Some(arg0) = args.first() {
+        filtered.push(arg0.clone());
+    }
+    if let Some(config) = &semantics.config {
+        filtered.push(OsString::from("--config"));
+        filtered.push(config.as_os_str().to_os_string());
+    }
+    if semantics.debug {
+        filtered.push(OsString::from("--debug"));
+    }
+    filtered.push(OsString::from("update"));
+    filtered.push(OsString::from("--path"));
+    filtered.push(semantics.path.as_os_str().to_os_string());
+    filtered
+}
+
+pub fn reexec_args(args: &[OsString]) -> Vec<OsString> {
+    let Some(original) = update_semantics(args) else {
+        return remove_exact_force(args);
+    };
+    if !original.force {
+        return args.to_vec();
+    }
+
+    let exact_filtered = remove_exact_force(args);
+    if let Some(filtered) = update_semantics(&exact_filtered)
+        && !filtered.force
+        && filtered.path == original.path
+        && filtered.config == original.config
+        && filtered.debug == original.debug
+    {
+        return exact_filtered;
+    }
+
+    canonical_update_args(args, &original)
 }
 
 fn default_os() -> String {

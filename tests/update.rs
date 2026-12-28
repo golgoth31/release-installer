@@ -4,6 +4,22 @@ use std::path::PathBuf;
 use clap::Parser;
 use ri::cli::{Cli, Commands};
 
+fn parse_update(args: &[OsString]) -> (bool, PathBuf, bool) {
+    let cli = Cli::try_parse_from(args).unwrap_or_else(|error| {
+        panic!(
+            "failed to parse {:?}: {error}",
+            args.iter()
+                .map(|arg| arg.to_string_lossy())
+                .collect::<Vec<_>>()
+        )
+    });
+    let debug = cli.debug;
+    match cli.command {
+        Commands::Update(update) => (update.force, update.path, debug),
+        other => panic!("expected update command, got {other:?}"),
+    }
+}
+
 #[test]
 fn force_flags_are_not_reexecuted() {
     let args = vec![
@@ -32,37 +48,48 @@ fn force_flags_are_not_reexecuted() {
 }
 
 #[test]
-fn clustered_force_flags_are_removed_without_losing_values_or_other_flags() {
-    let cases = [
+fn reexec_filter_preserves_clap_option_semantics() {
+    let cases = vec![
+        (vec!["ri", "update", "-pf", "--debug"], false, "f"),
+        (vec!["ri", "update", "-pf", "-f", "--debug"], true, "f"),
         (
             vec!["ri", "update", "-fp", "/tmp/bin", "--debug"],
-            vec!["ri", "update", "-p", "/tmp/bin", "--debug"],
+            true,
+            "/tmp/bin",
         ),
         (
             vec!["ri", "update", "-fp/tmp/bin", "--debug"],
-            vec!["ri", "update", "-p/tmp/bin", "--debug"],
+            true,
+            "/tmp/bin",
+        ),
+        (vec!["ri", "update", "-p/tmp/foo", "-f"], true, "/tmp/foo"),
+        (vec!["ri", "update", "-p/tmp/foo"], false, "/tmp/foo"),
+        (
+            vec!["ri", "update", "--force", "--path", "/tmp/bin"],
+            true,
+            "/tmp/bin",
         ),
         (
-            vec!["ri", "update", "-pf", "/tmp/bin", "--debug"],
-            vec!["ri", "update", "-p", "/tmp/bin", "--debug"],
+            vec!["ri", "update", "-f", "-p", "/tmp/bin"],
+            true,
+            "/tmp/bin",
         ),
     ];
 
-    for (args, expected) in cases {
+    for (args, expected_force, expected_path) in cases {
         let args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
-        let filtered = ri::update::reexec_args(&args);
-        let expected: Vec<OsString> = expected.into_iter().map(OsString::from).collect();
-        assert_eq!(filtered, expected);
+        let (original_force, original_path, original_debug) = parse_update(&args);
+        assert_eq!(original_force, expected_force);
+        assert_eq!(original_path, PathBuf::from(expected_path));
 
-        let cli = Cli::try_parse_from(filtered).expect("filtered update args should parse");
-        match cli.command {
-            Commands::Update(update) => {
-                assert!(!update.force);
-                assert_eq!(update.path, PathBuf::from("/tmp/bin"));
-            }
-            other => panic!("expected update command, got {other:?}"),
+        let filtered = ri::update::reexec_args(&args);
+        if !original_force {
+            assert_eq!(filtered, args, "no-force arguments must be preserved");
         }
-        assert!(cli.debug);
+        let (filtered_force, filtered_path, filtered_debug) = parse_update(&filtered);
+        assert!(!filtered_force, "force survived in {filtered:?}");
+        assert_eq!(filtered_path, original_path);
+        assert_eq!(filtered_debug, original_debug);
     }
 }
 
