@@ -218,7 +218,7 @@ fn migration_preserves_fields_and_loads_as_a_reference() {
     );
     assert_eq!(
         std::fs::metadata(&output).unwrap().permissions().mode() & 0o777,
-        0o600
+        0o644
     );
     let reference = load_reference(&output).unwrap();
     assert_eq!(reference.metadata.name, "hugo");

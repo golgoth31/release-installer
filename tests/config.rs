@@ -98,7 +98,7 @@ fn absolute_state_directories_are_preserved() {
 }
 
 #[test]
-fn write_default_creates_the_selected_parent_with_private_permissions() {
+fn write_default_creates_the_selected_parent_with_go_compatible_permissions() {
     let home = tempfile::tempdir().unwrap();
     let selected = home.path().join("nested/state/release-installer.yaml");
 
@@ -107,7 +107,7 @@ fn write_default_creates_the_selected_parent_with_private_permissions() {
     assert!(selected.is_file());
     assert_eq!(
         std::fs::metadata(&selected).unwrap().permissions().mode() & 0o777,
-        0o600
+        0o644
     );
     let loaded = Config::load(Some(&selected), home.path()).unwrap();
     assert_eq!(loaded.homedir, home.path().join(".release-installer"));

@@ -199,8 +199,8 @@ pub fn myself_reference(config: &Config) -> Reference {
 
 pub fn migrate_json_to_yaml(input: &Path, output: &Path) -> Result<()> {
     let value: serde_json::Value = serde_json::from_slice(&std::fs::read(input)?)?;
-    let yaml = serde_yaml::to_string(&value)?;
-    crate::fsutil::atomic_write(output, yaml.as_bytes(), 0o600)
+    let yaml = crate::go_yaml::to_string(&value, crate::go_yaml::Style::V2)?;
+    crate::fsutil::atomic_write(output, yaml.as_bytes(), 0o644)
 }
 
 fn require_nonempty(value: &str, field: &str) -> Result<()> {

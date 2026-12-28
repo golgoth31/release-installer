@@ -164,7 +164,8 @@ fn reuse_existing(
 
     installed.spec.default = true;
     installed.validate()?;
-    let manifest_bytes = serde_yaml::to_string(&installed)?.into_bytes();
+    let manifest_bytes =
+        crate::go_yaml::to_string(&installed, crate::go_yaml::Style::V2)?.into_bytes();
     create_link_parent(plan)?;
     let staging = tempfile::Builder::new()
         .prefix(".ri-install-")
@@ -287,7 +288,8 @@ impl InstallPlan {
                 })?,
         )?;
         let link_destination = default_link_path(&link_base, &binary_name, &link)?;
-        let manifest_bytes = serde_yaml::to_string(&installed)?.into_bytes();
+        let manifest_bytes =
+            crate::go_yaml::to_string(&installed, crate::go_yaml::Style::V2)?.into_bytes();
 
         Ok(Self {
             installed,

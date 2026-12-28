@@ -29,7 +29,7 @@ pub struct BinaryConfig {
     pub dir: PathBuf,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Clone)]
 struct ConfigFile {
     homedir: Option<PathBuf>,
     references: Option<ReferenceConfigFile>,
@@ -38,18 +38,18 @@ struct ConfigFile {
     repo: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Clone)]
 struct ReferenceConfigFile {
     dir: Option<PathBuf>,
     repo: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Clone)]
 struct ReleaseConfigFile {
     dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, Clone)]
 struct BinaryConfigFile {
     dir: Option<PathBuf>,
 }
@@ -77,6 +77,53 @@ impl Config {
         }
     }
 
+    fn document_defaults(home: &Path) -> Self {
+        let mut document = Self::defaults(home);
+        document.references.dir = PathBuf::from("references");
+        document.releases.dir = PathBuf::from("releases");
+        document
+    }
+
+    fn apply_file(&mut self, file: &ConfigFile, resolve_directories: bool) {
+        if let Some(homedir) = &file.homedir {
+            self.homedir = homedir.clone();
+        }
+        if let Some(repo) = &file.repo {
+            self.repo = repo.clone();
+        }
+        if let Some(references) = &file.references {
+            if let Some(dir) = &references.dir {
+                self.references.dir = if resolve_directories {
+                    resolve_from(&self.homedir, dir.clone())
+                } else {
+                    dir.clone()
+                };
+            }
+            if let Some(repo) = &references.repo {
+                self.references.repo = repo.clone();
+            }
+        }
+        if let Some(releases) = &file.releases
+            && let Some(dir) = &releases.dir
+        {
+            self.releases.dir = if resolve_directories {
+                resolve_from(&self.homedir, dir.clone())
+            } else {
+                dir.clone()
+            };
+        }
+        if let Some(binary) = &file.binary
+            && let Some(dir) = &binary.dir
+        {
+            self.binary.dir = dir.clone();
+        }
+    }
+
+    fn write_document(&self, destination: &Path) -> Result<()> {
+        let yaml = crate::go_yaml::to_string(self, crate::go_yaml::Style::V3)?;
+        crate::fsutil::atomic_write(destination, yaml.as_bytes(), 0o644)
+    }
+
     pub fn load(path: Option<&Path>, home: &Path) -> Result<Self> {
         let selected = path
             .map(Path::to_path_buf)
@@ -95,31 +142,12 @@ impl Config {
             Err(error) => return Err(Error::Io(error)),
         };
         let file: ConfigFile = serde_yaml::from_slice(&bytes)?;
+        let mut document = Self::document_defaults(home);
+        document.apply_file(&file, false);
         let mut config = Self::defaults(home);
-
-        if let Some(homedir) = file.homedir {
-            config.homedir = homedir;
-        }
-        if let Some(repo) = file.repo {
-            config.repo = repo;
-        }
-        if let Some(references) = file.references {
-            if let Some(dir) = references.dir {
-                config.references.dir = resolve_from(&config.homedir, dir);
-            }
-            if let Some(repo) = references.repo {
-                config.references.repo = repo;
-            }
-        }
-        if let Some(releases) = file.releases
-            && let Some(dir) = releases.dir
-        {
-            config.releases.dir = resolve_from(&config.homedir, dir);
-        }
-        if let Some(binary) = file.binary
-            && let Some(dir) = binary.dir
-        {
-            config.binary.dir = dir;
+        config.apply_file(&file, true);
+        if path.is_none() {
+            document.write_document(&selected)?;
         }
 
         Ok(config)
@@ -130,8 +158,7 @@ impl Config {
             Error::InvalidInput("configuration destination has no parent".to_owned())
         })?;
         let destination = parent.join("release-installer.yaml");
-        let yaml = serde_yaml::to_string(&Self::defaults(home))?;
-        crate::fsutil::atomic_write(&destination, yaml.as_bytes(), 0o600)
+        Self::document_defaults(home).write_document(&destination)
     }
 }
 
