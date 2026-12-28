@@ -217,28 +217,81 @@ fn looks_numeric(value: &str) -> bool {
         return false;
     }
     let plain = value.replace('_', "");
-    if plain.parse::<i64>().is_ok() || plain.parse::<u64>().is_ok() || plain.parse::<f64>().is_ok()
-    {
-        return true;
-    }
-    let unsigned = plain
-        .strip_prefix('+')
-        .or_else(|| plain.strip_prefix('-'))
-        .unwrap_or(&plain);
-    prefixed_digits(unsigned, "0x", |character| character.is_ascii_hexdigit())
-        || prefixed_digits(unsigned, "0b", |character| matches!(character, '0' | '1'))
-        || prefixed_digits(unsigned, "0o", |character| matches!(character, '0'..='7'))
-        || (unsigned.len() > 1
-            && unsigned.starts_with('0')
-            && unsigned
-                .chars()
-                .all(|character| matches!(character, '0'..='7')))
+    looks_go_integer(&plain) || looks_yaml_float(&plain).is_some_and(f64::is_finite)
 }
 
-fn prefixed_digits(value: &str, prefix: &str, valid: impl Fn(char) -> bool) -> bool {
-    value
-        .strip_prefix(prefix)
-        .is_some_and(|digits| !digits.is_empty() && digits.chars().all(valid))
+fn looks_go_integer(value: &str) -> bool {
+    if !value.is_ascii() {
+        return false;
+    }
+    let (negative, unsigned) = value
+        .strip_prefix('-')
+        .map_or((false, value), |unsigned| (true, unsigned));
+    let unsigned = unsigned.strip_prefix('+').unwrap_or(unsigned);
+    if unsigned.is_empty() {
+        return false;
+    }
+    let (radix, digits) = if unsigned.len() > 2 && unsigned[..2].eq_ignore_ascii_case("0x") {
+        (16, &unsigned[2..])
+    } else if unsigned.len() > 2 && unsigned[..2].eq_ignore_ascii_case("0b") {
+        (2, &unsigned[2..])
+    } else if unsigned.len() > 2 && unsigned[..2].eq_ignore_ascii_case("0o") {
+        (8, &unsigned[2..])
+    } else if unsigned.len() > 1 && unsigned.starts_with('0') {
+        (8, &unsigned[1..])
+    } else {
+        (10, unsigned)
+    };
+    if digits.is_empty() {
+        return false;
+    }
+    let Ok(magnitude) = u128::from_str_radix(digits, radix) else {
+        return false;
+    };
+    if negative {
+        magnitude <= (1_u128 << 63)
+    } else {
+        magnitude <= u128::from(u64::MAX)
+    }
+}
+
+fn looks_yaml_float(value: &str) -> Option<f64> {
+    let unsigned = value
+        .strip_prefix('+')
+        .or_else(|| value.strip_prefix('-'))
+        .unwrap_or(value);
+    let (mantissa, exponent) = unsigned
+        .split_once(['e', 'E'])
+        .map_or((unsigned, None), |(mantissa, exponent)| {
+            (mantissa, Some(exponent))
+        });
+    if let Some(exponent) = exponent {
+        let digits = exponent
+            .strip_prefix('+')
+            .or_else(|| exponent.strip_prefix('-'))
+            .unwrap_or(exponent);
+        if digits.is_empty() || !digits.chars().all(|character| character.is_ascii_digit()) {
+            return None;
+        }
+    }
+    let (whole, fraction) = mantissa
+        .split_once('.')
+        .map_or((mantissa, None), |(whole, fraction)| {
+            (whole, Some(fraction))
+        });
+    let valid_whole = if whole.is_empty() {
+        fraction.is_some()
+    } else {
+        whole.chars().all(|character| character.is_ascii_digit())
+    };
+    let valid_fraction = fraction.is_none_or(|part| {
+        part.chars().all(|character| character.is_ascii_digit())
+            && (!whole.is_empty() || !part.is_empty())
+    });
+    if !valid_whole || !valid_fraction || (whole.is_empty() && fraction.is_none()) {
+        return None;
+    }
+    value.parse::<f64>().ok()
 }
 
 fn looks_base60_float(value: &str) -> bool {
@@ -287,23 +340,115 @@ fn looks_timestamp(value: &str) -> bool {
     if !value.is_ascii() {
         return false;
     }
-    let bytes = value.as_bytes();
-    if bytes.len() < 8 || !bytes[..4].iter().all(u8::is_ascii_digit) || bytes[4] != b'-' {
-        return false;
-    }
-    let Some((month, after_month)) = parse_one_or_two_digits(&value[5..]) else {
+    let Some(remainder) = parse_date(value) else {
         return false;
     };
-    if !(1..=12).contains(&month) || !after_month.starts_with('-') {
+    if remainder.is_empty() {
+        return true;
+    }
+    let separator = remainder.as_bytes()[0];
+    if !matches!(separator, b'T' | b't' | b' ') {
         return false;
     }
-    let Some((day, remainder)) = parse_one_or_two_digits(&after_month[1..]) else {
+    let clock = if separator == b' ' {
+        remainder.trim_start_matches(' ')
+    } else {
+        &remainder[1..]
+    };
+    parse_clock(clock, separator != b' ')
+}
+
+fn parse_date(value: &str) -> Option<&str> {
+    let (year, remainder) = parse_fixed_digits(value, 4)?;
+    let remainder = remainder.strip_prefix('-')?;
+    let (month, remainder) = parse_one_or_two_digits(remainder)?;
+    let remainder = remainder.strip_prefix('-')?;
+    let (day, remainder) = parse_one_or_two_digits(remainder)?;
+    if !valid_date(year, month, day) {
+        return None;
+    }
+    Some(remainder)
+}
+
+fn valid_date(year: u32, month: u32, day: u32) -> bool {
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&day)
+}
+
+fn parse_clock(value: &str, timezone_required: bool) -> bool {
+    let Some((hour, remainder)) = parse_one_or_two_digits(value) else {
         return false;
     };
-    if !(1..=31).contains(&day) {
+    let Some(remainder) = remainder.strip_prefix(':') else {
+        return false;
+    };
+    let Some((minute, remainder)) = parse_one_or_two_digits(remainder) else {
+        return false;
+    };
+    let Some(remainder) = remainder.strip_prefix(':') else {
+        return false;
+    };
+    let Some((second, mut remainder)) = parse_one_or_two_digits(remainder) else {
+        return false;
+    };
+    if hour >= 24 || minute >= 60 || second >= 60 {
         return false;
     }
-    remainder.is_empty() || remainder.starts_with(['T', 't', ' '])
+    if remainder.starts_with(['.', ',']) {
+        remainder = &remainder[1..];
+        let digits = remainder
+            .char_indices()
+            .find_map(|(index, character)| (!character.is_ascii_digit()).then_some(index))
+            .unwrap_or(remainder.len());
+        if digits == 0 {
+            return false;
+        }
+        remainder = &remainder[digits..];
+    }
+    if timezone_required {
+        parse_timezone(remainder)
+    } else {
+        remainder.is_empty()
+    }
+}
+
+fn parse_timezone(value: &str) -> bool {
+    if value == "Z" {
+        return true;
+    }
+    if value.len() != 6
+        || !matches!(value.as_bytes()[0], b'+' | b'-')
+        || value.as_bytes()[3] != b':'
+    {
+        return false;
+    }
+    let Some(hour) = parse_two_digits(&value[1..3]) else {
+        return false;
+    };
+    let Some(minute) = parse_two_digits(&value[4..6]) else {
+        return false;
+    };
+    hour <= 24 && minute <= 60
+}
+
+fn parse_two_digits(value: &str) -> Option<u32> {
+    let (number, remainder) = parse_fixed_digits(value, 2)?;
+    remainder.is_empty().then_some(number)
+}
+
+fn parse_fixed_digits(value: &str, count: usize) -> Option<(u32, &str)> {
+    if value.len() < count || !value.as_bytes()[..count].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let number = value[..count].parse::<u32>().ok()?;
+    Some((number, &value[count..]))
 }
 
 fn parse_one_or_two_digits(value: &str) -> Option<(u32, &str)> {
