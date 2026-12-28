@@ -8,6 +8,7 @@ pub mod fsutil;
 pub mod install;
 pub mod network;
 pub mod release;
+pub mod remove;
 pub mod template;
 
 pub use error::{Error, Result};

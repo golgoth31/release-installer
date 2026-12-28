@@ -29,6 +29,8 @@ pub struct Cli {
 pub enum Commands {
     Init,
     Install(InstallArgs),
+    #[command(alias = "remove")]
+    Clean(CleanArgs),
     List(ListArgs),
     Version,
 }
@@ -82,6 +84,15 @@ pub struct ListArgs {
     pub noformat: bool,
 }
 
+#[derive(Debug, clap::Args)]
+pub struct CleanArgs {
+    pub release: String,
+    #[arg(short, long)]
+    pub version: Option<String>,
+    #[arg(short, long)]
+    pub purge: bool,
+}
+
 pub async fn run(cli: Cli) -> crate::Result<()> {
     let output = run_with_api_base(cli, GITHUB_API_BASE).await?;
     let stdout = std::io::stdout();
@@ -113,9 +124,22 @@ async fn run_with_api_base(cli: Cli, api_base: &str) -> Result<String> {
             crate::install::install(&mut release, &options, &home).await?;
             Ok("Release installed\n".to_owned())
         }
+        Commands::Clean(args) => clean(&config, &args),
         Commands::List(args) => list(&config, &args, api_base).await,
         Commands::Version => Ok(version(&config)),
     }
+}
+
+fn clean(config: &Config, args: &CleanArgs) -> Result<String> {
+    let versions = match &args.version {
+        Some(version) => vec![version.clone()],
+        None => Release::new(config, &args.release, "")?.list_versions()?,
+    };
+    for version in versions {
+        let release = Release::new(config, &args.release, &version)?;
+        crate::remove::remove(&release, args.purge)?;
+    }
+    Ok(String::new())
 }
 
 fn version(_config: &Config) -> String {
