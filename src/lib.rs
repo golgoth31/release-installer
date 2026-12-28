@@ -10,5 +10,6 @@ pub mod network;
 pub mod release;
 pub mod remove;
 pub mod template;
+pub mod update;
 
 pub use error::{Error, Result};

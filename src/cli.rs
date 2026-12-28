@@ -29,6 +29,7 @@ pub struct Cli {
 pub enum Commands {
     Init,
     Install(InstallArgs),
+    Update(UpdateArgs),
     #[command(alias = "remove")]
     Clean(CleanArgs),
     List(ListArgs),
@@ -49,6 +50,14 @@ pub struct InstallArgs {
     pub path: PathBuf,
     #[arg(short = 'd', long)]
     pub default: bool,
+    #[arg(short = 'f', long)]
+    pub force: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UpdateArgs {
+    #[arg(short = 'p', long, default_value = "~/bin")]
+    pub path: PathBuf,
     #[arg(short = 'f', long)]
     pub force: bool,
 }
@@ -123,6 +132,14 @@ async fn run_with_api_base(cli: Cli, api_base: &str) -> Result<String> {
             };
             crate::install::install(&mut release, &options, &home).await?;
             Ok("Release installed\n".to_owned())
+        }
+        Commands::Update(args) => {
+            let options = crate::update::UpdateOptions {
+                path: args.path,
+                force: args.force,
+            };
+            crate::update::update(&reqwest::Client::new(), &config, &options, &home).await?;
+            Ok(String::new())
         }
         Commands::Clean(args) => clean(&config, &args),
         Commands::List(args) => list(&config, &args, api_base).await,
