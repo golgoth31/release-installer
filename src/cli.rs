@@ -28,8 +28,38 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     Init,
+    Install(InstallArgs),
     List(ListArgs),
     Version,
+}
+
+#[derive(Debug, Args)]
+pub struct InstallArgs {
+    #[arg(value_name = "RELEASE")]
+    pub release: String,
+    #[arg(short = 'v', long)]
+    pub version: String,
+    #[arg(short = 'o', long, default_value_t = std::env::consts::OS.to_owned())]
+    pub os: String,
+    #[arg(short = 'a', long, default_value_t = default_arch())]
+    pub arch: String,
+    #[arg(short = 'p', long, default_value = "~/bin")]
+    pub path: PathBuf,
+    #[arg(short = 'd', long)]
+    pub default: bool,
+    #[arg(short = 'f', long)]
+    pub force: bool,
+}
+
+fn default_arch() -> String {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "386",
+        "arm" => "arm",
+        other => other,
+    }
+    .to_owned()
 }
 
 #[derive(Debug, Args)]
@@ -62,6 +92,18 @@ async fn run_with_api_base(cli: Cli, api_base: &str) -> Result<String> {
         Commands::Init => {
             init(&config).await?;
             Ok(String::new())
+        }
+        Commands::Install(args) => {
+            let mut release = Release::new(&config, &args.release, &args.version)?;
+            let options = crate::install::InstallOptions {
+                os: args.os,
+                arch: args.arch,
+                path: args.path,
+                default: args.default,
+                force: args.force,
+            };
+            crate::install::install(&mut release, &options, &home).await?;
+            Ok("Release installed\n".to_owned())
         }
         Commands::List(args) => list(&config, &args, api_base).await,
         Commands::Version => Ok(version(&config)),

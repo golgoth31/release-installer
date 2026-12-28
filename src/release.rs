@@ -10,6 +10,26 @@ use crate::definitions::{
 use crate::fsutil::ensure_within;
 use crate::{Error, Result};
 
+pub(crate) fn versioned_binary_path(
+    install_dir: &Path,
+    binary_name: &str,
+    version: &str,
+) -> Result<PathBuf> {
+    let relative = PathBuf::from(format!("{binary_name}_{version}"));
+    ensure_within(install_dir, &relative)?;
+    Ok(install_dir.join(relative))
+}
+
+pub(crate) fn default_link_path(base: &Path, binary_name: &str, link: &str) -> Result<PathBuf> {
+    let relative = if link.is_empty() {
+        Path::new(binary_name)
+    } else {
+        Path::new(link)
+    };
+    ensure_within(base, relative)?;
+    Ok(base.join(relative))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleasePaths {
     pub install_dir: PathBuf,

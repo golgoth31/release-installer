@@ -1,0 +1,585 @@
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+
+use assert_cmd::Command;
+use clap::Parser;
+use predicates::prelude::*;
+use ri::config::Config;
+use ri::definitions::{Reference, load_installed};
+use ri::install::{InstallOptions, install};
+use ri::release::Release;
+
+const VERSION: &str = "v1.2.3";
+const BINARY_MODE: u32 = 0o750;
+
+struct Fixture {
+    _temp: tempfile::TempDir,
+    home: PathBuf,
+    config: Config,
+    config_path: PathBuf,
+}
+
+impl Fixture {
+    fn new(base_url: &str) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let config = Config::defaults(&home);
+        std::fs::create_dir_all(&config.references.dir).unwrap();
+        let config_path = temp.path().join("config.yaml");
+        std::fs::write(
+            &config_path,
+            serde_yaml::to_string(&config).expect("failed to serialize test config"),
+        )
+        .unwrap();
+
+        let fixture = Self {
+            _temp: temp,
+            home,
+            config,
+            config_path,
+        };
+        fixture.update_reference(|reference| {
+            reference.spec.file.url = format!("{base_url}/{{{{ .Version }}}}");
+            reference.spec.file.src = "hugo_{{ .Version }}_{{ .Os }}_{{ .Arch }}".to_owned();
+            reference.spec.file.binary = "hugo".to_owned();
+            reference.spec.file.mode = "file".to_owned();
+            reference.spec.file.binary_path = ".".to_owned();
+            reference.spec.file.link = String::new();
+            reference.spec.checksum.check = false;
+            reference.spec.checksum.url = format!("{base_url}/{{{{ .Version }}}}");
+            reference.spec.checksum.file = "hugo_{{ .Version }}_SHA256SUMS.txt".to_owned();
+            reference.spec.checksum.format = "sha256".to_owned();
+        });
+        fixture
+    }
+
+    fn update_reference(&self, update: impl FnOnce(&mut Reference)) {
+        let path = self.config.references.dir.join("hugo.yaml");
+        let mut reference = ri::definitions::load_reference(&path).unwrap_or_else(|_| {
+            serde_yaml::from_str(include_str!("fixtures/reference.yaml")).unwrap()
+        });
+        update(&mut reference);
+        std::fs::write(path, serde_yaml::to_string(&reference).unwrap()).unwrap();
+    }
+
+    fn release(&self) -> Release {
+        Release::new(&self.config, "hugo", VERSION).unwrap()
+    }
+
+    fn options(&self) -> InstallOptions {
+        InstallOptions {
+            os: "linux".to_owned(),
+            arch: "amd64".to_owned(),
+            path: self.home.join("bin"),
+            default: false,
+            force: false,
+        }
+    }
+
+    fn asset_name() -> String {
+        format!("hugo_{VERSION}_linux_amd64")
+    }
+
+    fn asset_path() -> String {
+        format!("/{VERSION}/{}", Self::asset_name())
+    }
+
+    fn versioned_binary(&self, release: &Release) -> PathBuf {
+        release.paths.install_dir.join(format!("hugo_{VERSION}"))
+    }
+
+    fn manifest_bytes(&self, release: &Release) -> Vec<u8> {
+        let mut installed = release.installed.clone();
+        installed.spec.os = "linux".to_owned();
+        installed.spec.arch = "amd64".to_owned();
+        installed.spec.path = self.home.join("bin").to_string_lossy().into_owned();
+        installed.spec.binary = "hugo".to_owned();
+        installed.spec.default = false;
+        serde_yaml::to_string(&installed).unwrap().into_bytes()
+    }
+
+    fn write_existing(&self, release: &Release, binary: &[u8], manifest: &[u8]) {
+        std::fs::create_dir_all(&release.paths.install_dir).unwrap();
+        std::fs::write(self.versioned_binary(release), binary).unwrap();
+        std::fs::write(&release.paths.version_file, manifest).unwrap();
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::cargo_bin("ri").unwrap();
+        command
+            .env("HOME", &self.home)
+            .arg("--config")
+            .arg(&self.config_path);
+        command
+    }
+}
+
+async fn mock_asset(server: &httpmock::MockServer, status: u16, body: &'static [u8]) {
+    server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path(Fixture::asset_path());
+            then.status(status).body(body);
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn successful_file_install_swaps_binary_manifest_and_default_link() {
+    let server = httpmock::MockServer::start_async().await;
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path(Fixture::asset_path());
+            then.status(200).body(b"new-binary".as_slice());
+        })
+        .await;
+    let fixture = Fixture::new(&server.base_url());
+    std::fs::create_dir_all(fixture.home.join("bin")).unwrap();
+    let mut release = fixture.release();
+    let mut options = fixture.options();
+    options.default = true;
+
+    install(&mut release, &options, &fixture.home)
+        .await
+        .unwrap();
+
+    let binary = fixture.versioned_binary(&release);
+    assert_eq!(std::fs::read(&binary).unwrap(), b"new-binary");
+    assert_eq!(
+        std::fs::metadata(&binary).unwrap().permissions().mode() & 0o777,
+        BINARY_MODE
+    );
+    let installed = load_installed(&release.paths.version_file).unwrap();
+    assert_eq!(installed.spec.version, VERSION);
+    assert_eq!(installed.spec.os, "linux");
+    assert_eq!(installed.spec.arch, "amd64");
+    assert_eq!(installed.spec.binary, "hugo");
+    assert_eq!(
+        installed.spec.path,
+        fixture.home.join("bin").to_string_lossy()
+    );
+    assert!(installed.spec.default);
+    assert_eq!(
+        std::fs::read_to_string(&release.paths.default_file).unwrap(),
+        VERSION
+    );
+    assert_eq!(
+        std::fs::read_link(fixture.home.join("bin/hugo")).unwrap(),
+        binary
+    );
+    assert_no_transaction_artifacts(&release.paths.install_dir);
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn checksum_mismatch_preserves_the_existing_installation() {
+    let server = httpmock::MockServer::start_async().await;
+    let asset_mock = server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path(Fixture::asset_path());
+            then.status(200).body(b"new-binary".as_slice());
+        })
+        .await;
+    let checksum_mock = server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path(format!("/{VERSION}/hugo_{VERSION}_SHA256SUMS.txt"));
+            then.status(200)
+                .body(format!("{}  {}\n", "0".repeat(64), Fixture::asset_name()));
+        })
+        .await;
+    let fixture = Fixture::new(&server.base_url());
+    fixture.update_reference(|reference| reference.spec.checksum.check = true);
+    let mut release = fixture.release();
+    let original_manifest = fixture.manifest_bytes(&release);
+    fixture.write_existing(&release, b"known-good-binary", &original_manifest);
+    let mut options = fixture.options();
+    options.force = true;
+
+    let error = install(&mut release, &options, &fixture.home)
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("checksum"), "{error}");
+    assert_eq!(
+        std::fs::read(fixture.versioned_binary(&release)).unwrap(),
+        b"known-good-binary"
+    );
+    assert_eq!(
+        std::fs::read(&release.paths.version_file).unwrap(),
+        original_manifest
+    );
+    assert_no_transaction_artifacts(&release.paths.install_dir);
+    asset_mock.assert_async().await;
+    checksum_mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn failed_download_during_reinstall_preserves_binary_and_manifest_byte_for_byte() {
+    let server = httpmock::MockServer::start_async().await;
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path(Fixture::asset_path());
+            then.status(503).body(b"unavailable".as_slice());
+        })
+        .await;
+    let fixture = Fixture::new(&server.base_url());
+    let mut release = fixture.release();
+    let original_manifest = fixture.manifest_bytes(&release);
+    fixture.write_existing(&release, b"known-good-binary", &original_manifest);
+    let mut options = fixture.options();
+    options.force = true;
+
+    let result = install(&mut release, &options, &fixture.home).await;
+
+    assert!(matches!(result, Err(ri::Error::Http(_))));
+    assert_eq!(
+        std::fs::read(fixture.versioned_binary(&release)).unwrap(),
+        b"known-good-binary"
+    );
+    assert_eq!(
+        std::fs::read(&release.paths.version_file).unwrap(),
+        original_manifest
+    );
+    assert_no_transaction_artifacts(&release.paths.install_dir);
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn missing_destination_parent_is_created_for_the_default_link() {
+    let server = httpmock::MockServer::start_async().await;
+    mock_asset(&server, 200, b"new-binary").await;
+    let fixture = Fixture::new(&server.base_url());
+    let mut release = fixture.release();
+    let mut options = fixture.options();
+    options.path = fixture.home.join("missing/nested/bin");
+    options.default = true;
+
+    install(&mut release, &options, &fixture.home)
+        .await
+        .unwrap();
+
+    let link = options.path.join("hugo");
+    assert!(link.parent().unwrap().is_dir());
+    assert_eq!(
+        std::fs::read_link(link).unwrap(),
+        fixture.versioned_binary(&release)
+    );
+}
+
+#[tokio::test]
+async fn home_expansion_and_platform_mapping_are_applied() {
+    let server = httpmock::MockServer::start_async().await;
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path(format!("/{VERSION}/hugo_{VERSION}_darwin_armv7"));
+            then.status(200).body(b"mapped-binary".as_slice());
+        })
+        .await;
+    let fixture = Fixture::new(&server.base_url());
+    let mut release = fixture.release();
+    let mut options = fixture.options();
+    options.os = "darwin".to_owned();
+    options.arch = "arm".to_owned();
+    options.path = PathBuf::from("~/mapped/bin");
+    options.default = true;
+
+    install(&mut release, &options, &fixture.home)
+        .await
+        .unwrap();
+
+    let installed = load_installed(&release.paths.version_file).unwrap();
+    assert_eq!(installed.spec.os, "darwin");
+    assert_eq!(installed.spec.arch, "armv7");
+    assert_eq!(
+        installed.spec.path,
+        fixture.home.join("mapped/bin").to_string_lossy()
+    );
+    assert_eq!(
+        std::fs::read_link(fixture.home.join("mapped/bin/hugo")).unwrap(),
+        fixture.versioned_binary(&release)
+    );
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn managed_broken_symlink_is_replaced_using_symlink_metadata() {
+    let server = httpmock::MockServer::start_async().await;
+    mock_asset(&server, 200, b"new-binary").await;
+    let fixture = Fixture::new(&server.base_url());
+    let old_version = "v0.9.0";
+    let old_release = Release::new(&fixture.config, "hugo", old_version).unwrap();
+    std::fs::create_dir_all(&old_release.paths.install_dir).unwrap();
+    std::fs::create_dir_all(fixture.home.join("bin")).unwrap();
+    let mut old_installed = old_release.installed.clone();
+    old_installed.spec.os = "linux".to_owned();
+    old_installed.spec.arch = "amd64".to_owned();
+    old_installed.spec.path = fixture.home.join("bin").to_string_lossy().into_owned();
+    old_installed.spec.binary = "hugo".to_owned();
+    std::fs::write(
+        &old_release.paths.version_file,
+        serde_yaml::to_string(&old_installed).unwrap(),
+    )
+    .unwrap();
+    let broken_target = old_release
+        .paths
+        .install_dir
+        .join(format!("hugo_{old_version}"));
+    let link = fixture.home.join("bin/hugo");
+    symlink(&broken_target, &link).unwrap();
+    assert!(!link.exists());
+    assert!(
+        std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    let mut release = fixture.release();
+    let mut options = fixture.options();
+    options.default = true;
+
+    install(&mut release, &options, &fixture.home)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_link(link).unwrap(),
+        fixture.versioned_binary(&release)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&release.paths.default_file).unwrap(),
+        VERSION
+    );
+}
+
+#[tokio::test]
+async fn unmanaged_existing_symlink_is_refused_without_touching_its_target() {
+    let server = httpmock::MockServer::start_async().await;
+    let fixture = Fixture::new(&server.base_url());
+    std::fs::create_dir_all(fixture.home.join("bin")).unwrap();
+    let outside = fixture.home.join("outside");
+    std::fs::write(&outside, b"do-not-touch").unwrap();
+    let link = fixture.home.join("bin/hugo");
+    symlink(&outside, &link).unwrap();
+    let mut release = fixture.release();
+    let mut options = fixture.options();
+    options.default = true;
+
+    let error = install(&mut release, &options, &fixture.home)
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("unmanaged"), "{error}");
+    assert_eq!(std::fs::read_link(link).unwrap(), outside);
+    assert_eq!(
+        std::fs::read(fixture.home.join("outside")).unwrap(),
+        b"do-not-touch"
+    );
+    assert!(!fixture.versioned_binary(&release).exists());
+    assert!(!release.paths.version_file.exists());
+}
+
+#[tokio::test]
+async fn unmanaged_symlink_inside_the_install_dir_is_refused() {
+    let server = httpmock::MockServer::start_async().await;
+    mock_asset(&server, 200, b"new-binary").await;
+    let fixture = Fixture::new(&server.base_url());
+    let release = fixture.release();
+    std::fs::create_dir_all(&release.paths.install_dir).unwrap();
+    std::fs::create_dir_all(fixture.home.join("bin")).unwrap();
+    let target = release.paths.install_dir.join("unmanaged_binary");
+    std::fs::write(&target, b"do-not-touch").unwrap();
+    let link = fixture.home.join("bin/hugo");
+    symlink(&target, &link).unwrap();
+    let mut release = fixture.release();
+    let mut options = fixture.options();
+    options.default = true;
+
+    let error = install(&mut release, &options, &fixture.home)
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("unmanaged"), "{error}");
+    assert_eq!(std::fs::read_link(link).unwrap(), target);
+    assert_eq!(
+        std::fs::read(release.paths.install_dir.join("unmanaged_binary")).unwrap(),
+        b"do-not-touch"
+    );
+    assert!(!release.paths.version_file.exists());
+}
+
+#[tokio::test]
+async fn non_symlink_at_the_default_link_is_refused() {
+    let server = httpmock::MockServer::start_async().await;
+    let fixture = Fixture::new(&server.base_url());
+    std::fs::create_dir_all(fixture.home.join("bin")).unwrap();
+    let link = fixture.home.join("bin/hugo");
+    std::fs::write(&link, b"unmanaged-file").unwrap();
+    let mut release = fixture.release();
+    let mut options = fixture.options();
+    options.default = true;
+
+    let error = install(&mut release, &options, &fixture.home)
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("not a symlink"), "{error}");
+    assert_eq!(std::fs::read(link).unwrap(), b"unmanaged-file");
+    assert!(!release.paths.version_file.exists());
+}
+
+#[tokio::test]
+async fn archive_mode_installs_the_selected_binary() {
+    let server = httpmock::MockServer::start_async().await;
+    let archive = tar_gz_with_binary(b"archived-binary");
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path(format!("/{VERSION}/hugo.tar.gz"));
+            then.status(200).body(archive);
+        })
+        .await;
+    let fixture = Fixture::new(&server.base_url());
+    fixture.update_reference(|reference| {
+        reference.spec.file.mode = "archive".to_owned();
+        reference.spec.file.src = "hugo.tar.gz".to_owned();
+    });
+    let mut release = fixture.release();
+
+    install(&mut release, &fixture.options(), &fixture.home)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read(fixture.versioned_binary(&release)).unwrap(),
+        b"archived-binary"
+    );
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn install_cli_dispatches_and_prints_success_only_after_installation() {
+    let server = httpmock::MockServer::start_async().await;
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path(Fixture::asset_path());
+            then.status(200).body(b"cli-binary".as_slice());
+        })
+        .await;
+    let fixture = Fixture::new(&server.base_url());
+    let release = fixture.release();
+
+    fixture
+        .command()
+        .args(["install", "hugo", "--version", VERSION, "--os", "linux"])
+        .args(["--arch", "amd64", "--default"])
+        .arg("--path")
+        .arg(fixture.home.join("bin"))
+        .assert()
+        .success()
+        .stdout("Release installed\n")
+        .stderr("");
+
+    assert_eq!(
+        std::fs::read(fixture.versioned_binary(&release)).unwrap(),
+        b"cli-binary"
+    );
+    assert!(release.paths.version_file.is_file());
+    mock.assert_async().await;
+}
+
+#[test]
+fn install_cli_preserves_short_flags_and_defaults() {
+    let cli = ri::cli::Cli::try_parse_from([
+        "ri", "install", "hugo", "-v", VERSION, "-o", "windows", "-a", "386", "-p", "~/custom",
+        "-d", "-f",
+    ])
+    .unwrap();
+    match cli.command {
+        ri::cli::Commands::Install(args) => {
+            assert_eq!(args.release, "hugo");
+            assert_eq!(args.version, VERSION);
+            assert_eq!(args.os, "windows");
+            assert_eq!(args.arch, "386");
+            assert_eq!(args.path, PathBuf::from("~/custom"));
+            assert!(args.default);
+            assert!(args.force);
+        }
+        _ => panic!("expected install command"),
+    }
+
+    let cli = ri::cli::Cli::try_parse_from(["ri", "install", "hugo", "-v", VERSION]).unwrap();
+    match cli.command {
+        ri::cli::Commands::Install(args) => {
+            assert_eq!(args.os, std::env::consts::OS);
+            let expected_arch = match std::env::consts::ARCH {
+                "x86_64" => "amd64",
+                "aarch64" => "arm64",
+                "x86" => "386",
+                "arm" => "arm",
+                other => other,
+            };
+            assert_eq!(args.arch, expected_arch);
+            assert_eq!(args.path, PathBuf::from("~/bin"));
+            assert!(!args.default);
+            assert!(!args.force);
+        }
+        _ => panic!("expected install command"),
+    }
+}
+
+#[test]
+fn install_cli_requires_a_version() {
+    let fixture = Fixture::new("http://127.0.0.1:9");
+
+    fixture
+        .command()
+        .args(["install", "hugo", "--os", "linux", "--arch", "amd64"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--version"))
+        .stderr(predicate::str::contains("required"));
+}
+
+#[test]
+fn failed_copy_preserves_the_existing_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("missing-source");
+    let destination = dir.path().join("installed-binary");
+    std::fs::write(&destination, b"known-good-binary").unwrap();
+
+    assert!(ri::fsutil::copy_atomic(&source, &destination, 0o600).is_err());
+    assert_eq!(std::fs::read(&destination).unwrap(), b"known-good-binary");
+}
+
+fn assert_no_transaction_artifacts(install_dir: &Path) {
+    let leftovers: Vec<_> = std::fs::read_dir(install_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with(".ri-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "transaction artifacts remain: {leftovers:?}"
+    );
+}
+
+fn tar_gz_with_binary(contents: &[u8]) -> Vec<u8> {
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_mode(0o750);
+    header.set_size(contents.len() as u64);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, "nested/hugo", contents)
+        .unwrap();
+    builder.into_inner().unwrap().finish().unwrap()
+}
