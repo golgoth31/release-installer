@@ -1,6 +1,7 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -198,7 +199,8 @@ fn validate_installed_binary(
     home: &Path,
 ) -> Result<PathBuf> {
     validate_update_version(version)?;
-    let binary = versioned_binary_path(&release.paths.install_dir, "ri", version)?;
+    let link_base = expand_home(install_path, home)?;
+    let binary = versioned_binary_path(&link_base, "ri", version)?;
     let metadata = std::fs::symlink_metadata(&binary)?;
     if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
         return Err(Error::InvalidInput(format!(
@@ -207,7 +209,7 @@ fn validate_installed_binary(
         )));
     }
 
-    let install_root = release.paths.install_dir.canonicalize()?;
+    let install_root = link_base.canonicalize()?;
     let binary_parent = binary
         .parent()
         .ok_or_else(|| Error::InvalidInput("installed update binary has no parent".to_owned()))?;
@@ -231,7 +233,6 @@ fn validate_installed_binary(
         ));
     }
 
-    let link_base = expand_home(install_path, home)?;
     let link = default_link_path(&link_base, "ri", "")?;
     let link_metadata = std::fs::symlink_metadata(&link)?;
     if !link_metadata.file_type().is_symlink() {
@@ -407,6 +408,7 @@ fn extract_definition_archive(archive_path: &Path, destination: &Path) -> Result
     for name in names {
         let output = destination.join(&name);
         archive::extract_archive(archive_path, &name, &output)?;
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o644))?;
         load_reference(&output)
             .map_err(|error| Error::InvalidInput(format!("invalid definition {name}: {error}")))?;
     }
@@ -570,7 +572,7 @@ mod tests {
             let config = Config::defaults(&home);
             let mut release = Release::new(&config, "myself", version).unwrap();
             std::fs::create_dir_all(&release.paths.install_dir).unwrap();
-            let binary = release.paths.install_dir.join(format!("ri_{version}"));
+            let binary = bin.join(format!("ri_{version}"));
             std::fs::write(&binary, contents).unwrap();
             std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(mode)).unwrap();
             release.installed.spec.os = "linux".to_owned();
@@ -786,6 +788,14 @@ mod tests {
             "hugo"
         );
         assert!(!config.references.dir.join("README.md").exists());
+        assert_eq!(
+            std::fs::metadata(config.references.dir.join("hugo.yaml"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
         assert_no_transaction_artifacts(&config);
         releases.assert_async().await;
         download.assert_async().await;
@@ -870,11 +880,7 @@ mod tests {
         .await
         .unwrap();
 
-        let expected_binary = config
-            .releases
-            .dir
-            .join("myself")
-            .join(format!("ri_{latest}"));
+        let expected_binary = bin.join(format!("ri_{latest}"));
         {
             let captured = captured.lock().unwrap();
             let (reexec_path, filtered) = captured.as_ref().unwrap();

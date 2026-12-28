@@ -51,11 +51,6 @@ impl RemovalPlan {
 
         let binary_name =
             crate::template::render(&release.reference.spec.file.binary, &installed.spec)?;
-        let binary = versioned_binary_path(
-            &release.paths.install_dir,
-            &binary_name,
-            &installed.spec.version,
-        )?;
         if binary_name != installed.spec.binary {
             return Err(Error::InvalidInput(
                 "reference binary does not match the manifest".to_owned(),
@@ -64,6 +59,7 @@ impl RemovalPlan {
 
         let link_base = PathBuf::from(&installed.spec.path);
         validate_absolute_base(&link_base)?;
+        let binary = versioned_binary_path(&link_base, &binary_name, &installed.spec.version)?;
         let link_name =
             crate::template::render(&release.reference.spec.file.link, &installed.spec)?;
         let link = default_link_path(&link_base, &binary_name, &link_name)?;
@@ -76,7 +72,7 @@ impl RemovalPlan {
         let purge_default = is_default && purge;
 
         let mut targets = Vec::new();
-        add_target(&mut targets, &binary, &release.paths.install_dir, true)?;
+        add_target(&mut targets, &binary, &link_base, true)?;
         if purge_default {
             add_target(&mut targets, &link, &link_base, false)?;
             add_target(
@@ -385,14 +381,10 @@ mod tests {
             installed.spec.default = true;
             let manifest_bytes = serde_yaml::to_string(&installed).unwrap().into_bytes();
             std::fs::write(&release.paths.version_file, &manifest_bytes).unwrap();
-            std::fs::write(
-                release.paths.install_dir.join(format!("hugo_{VERSION}")),
-                b"binary",
-            )
-            .unwrap();
+            std::fs::write(home.join("bin").join(format!("hugo_{VERSION}")), b"binary").unwrap();
             std::fs::write(&release.paths.default_file, VERSION).unwrap();
             std::os::unix::fs::symlink(
-                release.paths.install_dir.join(format!("hugo_{VERSION}")),
+                home.join("bin").join(format!("hugo_{VERSION}")),
                 home.join("bin/hugo"),
             )
             .unwrap();
@@ -410,11 +402,7 @@ mod tests {
         }
 
         fn binary(&self) -> PathBuf {
-            self.config
-                .releases
-                .dir
-                .join("hugo")
-                .join(format!("hugo_{VERSION}"))
+            self.home.join("bin").join(format!("hugo_{VERSION}"))
         }
 
         fn manifest(&self) -> PathBuf {
@@ -483,6 +471,7 @@ mod tests {
 
     struct MultiFixture {
         _temp: tempfile::TempDir,
+        home: PathBuf,
         config: Config,
         manifests: Vec<Vec<u8>>,
     }
@@ -496,6 +485,7 @@ mod tests {
             std::fs::create_dir_all(&home).unwrap();
             let config = Config::defaults(&home);
             std::fs::create_dir_all(&config.references.dir).unwrap();
+            std::fs::create_dir_all(home.join("bin")).unwrap();
             let reference: Reference =
                 serde_yaml::from_str(include_str!("../tests/fixtures/reference.yaml")).unwrap();
             std::fs::write(
@@ -515,7 +505,7 @@ mod tests {
                 let manifest = serde_yaml::to_string(&installed).unwrap().into_bytes();
                 std::fs::write(&release.paths.version_file, &manifest).unwrap();
                 std::fs::write(
-                    release.paths.install_dir.join(format!("hugo_{version}")),
+                    home.join("bin").join(format!("hugo_{version}")),
                     format!("binary-{version}"),
                 )
                 .unwrap();
@@ -524,6 +514,7 @@ mod tests {
 
             Self {
                 _temp: temp,
+                home,
                 config,
                 manifests,
             }
@@ -537,11 +528,7 @@ mod tests {
         }
 
         fn binary(&self, version: &str) -> PathBuf {
-            self.config
-                .releases
-                .dir
-                .join("hugo")
-                .join(format!("hugo_{version}"))
+            self.home.join("bin").join(format!("hugo_{version}"))
         }
 
         fn manifest(&self, version: &str) -> PathBuf {

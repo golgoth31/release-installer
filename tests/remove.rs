@@ -110,7 +110,7 @@ impl Fixture {
     }
 
     fn binary_for(&self, version: &str, binary: &str) -> PathBuf {
-        self.install_dir().join(format!("{binary}_{version}"))
+        self.home.join("bin").join(format!("{binary}_{version}"))
     }
 
     fn manifest(&self, version: &str) -> PathBuf {
@@ -263,11 +263,11 @@ fn unsafe_reference_binary_is_rejected_before_any_removal() {
 }
 
 #[test]
-fn remove_rejects_a_symlinked_binary_parent_outside_the_install_dir() {
+fn remove_rejects_a_symlinked_binary_parent_outside_the_link_base() {
     let fixture = Fixture::new();
     fixture.update_reference(|reference| reference.spec.file.binary = "nested/hugo".to_owned());
     let release = fixture.write_version_with_fields(VERSION, false, "nested/hugo", "");
-    let nested = fixture.install_dir().join("nested");
+    let nested = fixture.home.join("bin/nested");
     let outside = fixture.home.join("outside-binary");
     std::fs::remove_dir_all(&nested).unwrap();
     std::fs::create_dir(&outside).unwrap();
@@ -372,10 +372,26 @@ fn clean_without_a_version_iterates_over_installed_versions() {
 
 #[test]
 fn clean_without_release_is_a_usage_error() {
-    Command::cargo_bin("ri")
-        .unwrap()
+    let fixture = Fixture::new();
+    let release = fixture.write_version(VERSION, false);
+    let binary_before = std::fs::read(fixture.binary(VERSION)).unwrap();
+    let manifest_before = std::fs::read(&release.paths.version_file).unwrap();
+
+    fixture
+        .command()
         .arg("clean")
         .assert()
-        .failure()
+        .code(2)
+        .stderr(predicate::str::contains("Usage:"))
+        .stderr(predicate::str::contains("<RELEASE>"))
         .stderr(predicate::str::contains("required"));
+
+    assert_eq!(
+        std::fs::read(fixture.binary(VERSION)).unwrap(),
+        binary_before
+    );
+    assert_eq!(
+        std::fs::read(&release.paths.version_file).unwrap(),
+        manifest_before
+    );
 }

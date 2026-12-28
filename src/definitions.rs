@@ -27,6 +27,7 @@ pub struct InstalledRelease {
 #[serde(rename_all = "camelCase")]
 pub struct Metadata {
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub web: String,
 }
 
@@ -124,7 +125,9 @@ impl Reference {
 
 impl InstalledRelease {
     pub fn validate(&self) -> Result<()> {
-        if self.kind != "Release" || self.api_version != "release/v1" {
+        if self.kind != "Release"
+            || !matches!(self.api_version.as_str(), "release/v1" | "install/v1")
+        {
             return Err(Error::InvalidInput(format!(
                 "unsupported apiVersion {:?} for installed release kind {:?}",
                 self.api_version, self.kind

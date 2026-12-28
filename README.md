@@ -50,9 +50,10 @@ ri install terraform --version 0.13.2 --default
 
 Install options are:
 
-- `--os`, `-o`: target OS (default: the current OS; `darwin` on macOS);
-- `--arch`, `-a`: target architecture (default: the current architecture, such as `amd64` or `arm64`);
-- `--path`, `-p`: default-link directory (default: `~/bin`);
+- `--apiVersion`: installed-release API version (default: `install/v1`);
+- `--os`, `-o`: target OS (default: `linux`);
+- `--arch`, `-a`: target architecture (default: `amd64`);
+- `--path`, `-p`: destination for the versioned binary and its default link, which should be in your `PATH` (default: `~/bin`);
 - `--default`, `-d`: activate this version's default link;
 - `--force`, `-f`: reinstall even when the version is already present.
 

@@ -42,9 +42,11 @@ pub struct InstallArgs {
     pub release: String,
     #[arg(short = 'v', long)]
     pub version: String,
-    #[arg(short = 'o', long, default_value_t = default_os())]
+    #[arg(long = "apiVersion", default_value = "install/v1")]
+    pub api_version: String,
+    #[arg(short = 'o', long, default_value = "linux")]
     pub os: String,
-    #[arg(short = 'a', long, default_value_t = default_arch())]
+    #[arg(short = 'a', long, default_value = "amd64")]
     pub arch: String,
     #[arg(short = 'p', long, default_value = "~/bin")]
     pub path: PathBuf,
@@ -60,25 +62,6 @@ pub struct UpdateArgs {
     pub path: PathBuf,
     #[arg(short = 'f', long)]
     pub force: bool,
-}
-
-fn default_os() -> String {
-    match std::env::consts::OS {
-        "macos" => "darwin",
-        other => other,
-    }
-    .to_owned()
-}
-
-fn default_arch() -> String {
-    match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        "x86" => "386",
-        "arm" => "arm",
-        other => other,
-    }
-    .to_owned()
 }
 
 #[derive(Debug, Args)]
@@ -123,6 +106,7 @@ async fn run_with_api_base(cli: Cli, api_base: &str) -> Result<String> {
         }
         Commands::Install(args) => {
             let mut release = Release::new(&config, &args.release, &args.version)?;
+            release.installed.api_version = args.api_version;
             let options = crate::install::InstallOptions {
                 os: args.os,
                 arch: args.arch,
@@ -130,8 +114,8 @@ async fn run_with_api_base(cli: Cli, api_base: &str) -> Result<String> {
                 default: args.default,
                 force: args.force,
             };
-            crate::install::install(&mut release, &options, &home).await?;
-            Ok("Release installed\n".to_owned())
+            let report = crate::install::install_with_report(&mut release, &options, &home).await?;
+            Ok(install_output(&report))
         }
         Commands::Update(args) => {
             let options = crate::update::UpdateOptions {
@@ -139,7 +123,10 @@ async fn run_with_api_base(cli: Cli, api_base: &str) -> Result<String> {
                 force: args.force,
             };
             crate::update::update(&reqwest::Client::new(), &config, &options, &home).await?;
-            Ok(String::new())
+            Ok(format!(
+                "\n» Current ri version: {}\nNo need to update ri binary\nUpdating reference definitions\n✓ Done\n",
+                crate::build_info::BUILD.version
+            ))
         }
         Commands::Clean(args) => clean(&config, &args),
         Commands::List(args) => list(&config, &args, api_base).await,
@@ -147,17 +134,65 @@ async fn run_with_api_base(cli: Cli, api_base: &str) -> Result<String> {
     }
 }
 
+fn install_output(report: &crate::install::InstallReport) -> String {
+    let mut output = format!(
+        "Installing {:?}\n» Requested:\n»   Version: {}\n»   OS:      {}\n»   Arch:    {}\n»   Default: {}\n»   Path:    {}\n",
+        report.release_name,
+        report.version,
+        report.os,
+        report.arch,
+        report.default,
+        report.path.display()
+    );
+    if report.reused {
+        output.push_str("✓ This version is already installed\n");
+    } else {
+        output.push_str("  Release files\n");
+        if let Some(url) = &report.checksum_url {
+            output.push_str(&format!("» Checksum file: {url}\n"));
+        }
+        output.push_str(&format!(
+            "» Archive file:  {}\n  Downloading files\n",
+            report.archive_url
+        ));
+        output.push_str(&format!(
+            "» File saved as: {}\n",
+            report.binary_destination.display()
+        ));
+    }
+    if report.default {
+        output.push_str(&format!(
+            "\n» Creating symlink: {}\n\n✓ Done\n",
+            report.link_destination.display()
+        ));
+    }
+    output.push_str("\n✓ Release installed\n");
+    output
+}
+
 fn clean(config: &Config, args: &CleanArgs) -> Result<String> {
     let versions = match &args.version {
         Some(version) => vec![version.clone()],
         None => Release::new(config, &args.release, "")?.list_versions()?,
     };
+    let output_versions = versions.clone();
     let releases = versions
         .into_iter()
         .map(|version| Release::new(config, &args.release, &version))
         .collect::<Result<Vec<_>>>()?;
     crate::remove::remove_all(&releases, args.purge)?;
-    Ok(String::new())
+    if let Some(version) = &args.version {
+        return Ok(format!(
+            "Cleaning version {version:?} from release {:?}\n✓ Done\n",
+            args.release
+        ));
+    }
+
+    let mut output = format!("Cleaning {:?}\n", args.release);
+    for version in output_versions {
+        output.push_str(&format!("» Remove files for version {version}\n✓ Done\n"));
+    }
+    Ok(output)
 }
 
 fn version(_config: &Config) -> String {

@@ -1,5 +1,9 @@
 VERSION ?= $(shell git describe --tags --always 2>/dev/null || printf dev)
 DIST_DIR ?= dist
+RI_VERSION ?= $(VERSION)
+RI_BUILD_DATE ?= $(shell date -u +'%Y-%m-%dT%H:%M:%SZ')
+RI_BUILT_BY ?= make
+export RI_VERSION RI_BUILD_DATE RI_BUILT_BY
 
 LINUX_AMD64_TARGET := x86_64-unknown-linux-gnu
 LINUX_ARM64_TARGET := aarch64-unknown-linux-gnu

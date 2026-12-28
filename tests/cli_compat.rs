@@ -157,6 +157,7 @@ async fn github_versions_at_reads_tags_and_honors_the_limit() {
         .mock_async(|when, then| {
             when.method(httpmock::Method::GET)
                 .path("/repos/owner/repo/releases")
+                .query_param("page", "1")
                 .query_param("per_page", "2")
                 .header("user-agent", "ri");
             then.status(200).json_body(serde_json::json!([

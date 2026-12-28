@@ -87,7 +87,12 @@ impl Fixture {
     }
 
     fn versioned_binary(&self, release: &Release) -> PathBuf {
-        release.paths.install_dir.join(format!("hugo_{VERSION}"))
+        let base = if release.installed.spec.path.is_empty() {
+            self.home.join("bin")
+        } else {
+            PathBuf::from(&release.installed.spec.path)
+        };
+        base.join(format!("hugo_{VERSION}"))
     }
 
     fn manifest_bytes(&self, release: &Release) -> Vec<u8> {
@@ -102,7 +107,9 @@ impl Fixture {
 
     fn write_existing(&self, release: &Release, binary: &[u8], manifest: &[u8]) {
         std::fs::create_dir_all(&release.paths.install_dir).unwrap();
-        std::fs::write(self.versioned_binary(release), binary).unwrap();
+        let binary_path = self.versioned_binary(release);
+        std::fs::create_dir_all(binary_path.parent().unwrap()).unwrap();
+        std::fs::write(binary_path, binary).unwrap();
         std::fs::write(&release.paths.version_file, manifest).unwrap();
     }
 
@@ -151,6 +158,14 @@ async fn successful_file_install_swaps_binary_manifest_and_default_link() {
     assert_eq!(
         std::fs::metadata(&binary).unwrap().permissions().mode() & 0o777,
         BINARY_MODE
+    );
+    assert_eq!(
+        std::fs::metadata(&release.paths.install_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o750
     );
     let installed = load_installed(&release.paths.version_file).unwrap();
     assert_eq!(installed.spec.version, VERSION);
@@ -359,10 +374,7 @@ async fn managed_broken_symlink_is_replaced_using_symlink_metadata() {
         serde_yaml::to_string(&old_installed).unwrap(),
     )
     .unwrap();
-    let broken_target = old_release
-        .paths
-        .install_dir
-        .join(format!("hugo_{old_version}"));
+    let broken_target = fixture.home.join("bin").join(format!("hugo_{old_version}"));
     let link = fixture.home.join("bin/hugo");
     symlink(&broken_target, &link).unwrap();
     assert!(!link.exists());
@@ -530,7 +542,7 @@ async fn existing_canonical_previous_version_at_the_expected_parent_is_managed()
     let mut release = fixture.release();
     std::fs::create_dir_all(&release.paths.install_dir).unwrap();
     std::fs::create_dir_all(fixture.home.join("bin")).unwrap();
-    let target = release.paths.install_dir.join("hugo_v0.9.0");
+    let target = fixture.home.join("bin").join("hugo_v0.9.0");
     std::fs::write(&target, b"known-good-binary").unwrap();
     let link = fixture.home.join("bin/hugo");
     symlink(&target, &link).unwrap();
@@ -656,7 +668,7 @@ async fn install_cli_dispatches_and_prints_success_only_after_installation() {
         .arg(fixture.home.join("bin"))
         .assert()
         .success()
-        .stdout("Release installed\n")
+        .stdout(predicate::str::contains("✓ Release installed\n"))
         .stderr("");
 
     assert_eq!(
@@ -668,15 +680,14 @@ async fn install_cli_dispatches_and_prints_success_only_after_installation() {
 }
 
 #[tokio::test]
-async fn install_cli_uses_functional_host_os_and_arch_defaults() {
+async fn install_cli_uses_documented_linux_amd64_and_api_version_defaults() {
     let server = httpmock::MockServer::start_async().await;
-    let os = expected_host_os();
-    let arch = expected_manifest_arch();
     let mock = server
         .mock_async(|when, then| {
             when.method(httpmock::Method::GET)
-                .path(format!("/{VERSION}/hugo_{VERSION}_{os}_{arch}"));
-            then.status(200).body(b"host-default-binary".as_slice());
+                .path(format!("/{VERSION}/hugo_{VERSION}_linux_amd64"));
+            then.status(200)
+                .body(b"documented-default-binary".as_slice());
         })
         .await;
     let fixture = Fixture::new(&server.base_url());
@@ -689,15 +700,16 @@ async fn install_cli_uses_functional_host_os_and_arch_defaults() {
         .arg(fixture.home.join("bin"))
         .assert()
         .success()
-        .stdout("Release installed\n")
+        .stdout(predicate::str::contains("✓ Release installed\n"))
         .stderr("");
 
     let installed = load_installed(&release.paths.version_file).unwrap();
-    assert_eq!(installed.spec.os, os);
-    assert_eq!(installed.spec.arch, arch);
+    assert_eq!(installed.api_version, "install/v1");
+    assert_eq!(installed.spec.os, "linux");
+    assert_eq!(installed.spec.arch, "amd64");
     assert_eq!(
         std::fs::read(fixture.versioned_binary(&release)).unwrap(),
-        b"host-default-binary"
+        b"documented-default-binary"
     );
     mock.assert_async().await;
 }
@@ -705,8 +717,21 @@ async fn install_cli_uses_functional_host_os_and_arch_defaults() {
 #[test]
 fn install_cli_preserves_short_flags_and_defaults() {
     let cli = ri::cli::Cli::try_parse_from([
-        "ri", "install", "hugo", "-v", VERSION, "-o", "windows", "-a", "386", "-p", "~/custom",
-        "-d", "-f",
+        "ri",
+        "install",
+        "hugo",
+        "-v",
+        VERSION,
+        "-o",
+        "windows",
+        "-a",
+        "386",
+        "-p",
+        "~/custom",
+        "-d",
+        "-f",
+        "--apiVersion",
+        "release/v1",
     ])
     .unwrap();
     match cli.command {
@@ -716,6 +741,7 @@ fn install_cli_preserves_short_flags_and_defaults() {
             assert_eq!(args.os, "windows");
             assert_eq!(args.arch, "386");
             assert_eq!(args.path, PathBuf::from("~/custom"));
+            assert_eq!(args.api_version, "release/v1");
             assert!(args.default);
             assert!(args.force);
         }
@@ -725,8 +751,9 @@ fn install_cli_preserves_short_flags_and_defaults() {
     let cli = ri::cli::Cli::try_parse_from(["ri", "install", "hugo", "-v", VERSION]).unwrap();
     match cli.command {
         ri::cli::Commands::Install(args) => {
-            assert_eq!(args.os, expected_host_os());
-            assert_eq!(args.arch, expected_host_arch());
+            assert_eq!(args.os, "linux");
+            assert_eq!(args.arch, "amd64");
+            assert_eq!(args.api_version, "install/v1");
             assert_eq!(args.path, PathBuf::from("~/bin"));
             assert!(!args.default);
             assert!(!args.force);
@@ -836,30 +863,4 @@ fn write_odc_entry(buffer: &mut Vec<u8>, name: &str, contents: &[u8], mode: u32)
 
 fn octal(value: u64, width: usize) -> String {
     format!("{value:0width$o}", width = width)
-}
-
-fn expected_host_os() -> String {
-    match std::env::consts::OS {
-        "macos" => "darwin",
-        other => other,
-    }
-    .to_owned()
-}
-
-fn expected_host_arch() -> String {
-    match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        "x86" => "386",
-        "arm" => "arm",
-        other => other,
-    }
-    .to_owned()
-}
-
-fn expected_manifest_arch() -> String {
-    match expected_host_arch().as_str() {
-        "arm" => "armv7".to_owned(),
-        other => other.to_owned(),
-    }
 }

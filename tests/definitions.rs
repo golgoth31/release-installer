@@ -51,6 +51,17 @@ fn load_installed_reads_all_yaml_fields() {
 }
 
 #[test]
+fn empty_metadata_web_is_omitted_and_defaults_when_loaded() {
+    let mut installed = load_installed(&fixture("release.yaml")).unwrap();
+    installed.metadata.web.clear();
+
+    let yaml = serde_yaml::to_string(&installed).unwrap();
+    assert!(!yaml.contains("web:"), "{yaml}");
+    let loaded: InstalledRelease = serde_yaml::from_str(&yaml).unwrap();
+    assert_eq!(loaded.metadata.web, "");
+}
+
+#[test]
 fn missing_required_reference_fields_are_not_defaulted() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("missing.yaml");

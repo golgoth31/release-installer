@@ -38,7 +38,7 @@ pub async fn github_versions_at(
         tag_name: String,
     }
 
-    let url = format!("{api_base}/repos/{owner}/{repo}/releases?per_page={limit}");
+    let url = format!("{api_base}/repos/{owner}/{repo}/releases?page=1&per_page={limit}");
     let response = client
         .get(url)
         .header(reqwest::header::USER_AGENT, "ri")
