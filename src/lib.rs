@@ -5,6 +5,7 @@ pub mod config;
 pub mod definitions;
 pub mod error;
 pub mod fsutil;
+pub mod network;
 pub mod release;
 pub mod template;
 
