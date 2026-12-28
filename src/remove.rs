@@ -8,16 +8,29 @@ pub fn remove(release: &Release, purge: bool) -> Result<()> {
     remove_with_rename(release, purge, |from, to| std::fs::rename(from, to))
 }
 
-pub(crate) fn preflight(release: &Release, purge: bool) -> Result<()> {
-    RemovalPlan::new(release, purge).map(|_| ())
+pub(crate) fn remove_all(releases: &[Release], purge: bool) -> Result<()> {
+    remove_all_with_rename(releases, purge, |from, to| std::fs::rename(from, to))
 }
 
-fn remove_with_rename<F>(release: &Release, purge: bool, mut rename: F) -> Result<()>
+fn remove_with_rename<F>(release: &Release, purge: bool, rename: F) -> Result<()>
 where
     F: FnMut(&Path, &Path) -> std::io::Result<()>,
 {
-    let plan = RemovalPlan::new(release, purge)?;
-    let mut transaction = RemovalTransaction::new(plan.targets)?;
+    remove_all_with_rename(std::slice::from_ref(release), purge, rename)
+}
+
+fn remove_all_with_rename<F>(releases: &[Release], purge: bool, mut rename: F) -> Result<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let targets: Vec<RemovalTarget> = releases
+        .iter()
+        .map(|release| RemovalPlan::new(release, purge))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flat_map(|plan| plan.targets)
+        .collect();
+    let mut transaction = RemovalTransaction::new(targets)?;
     for index in 0..transaction.files.len() {
         if let Err(error) = transaction.stage(index, &mut rename) {
             return Err(transaction.rollback(error, &mut rename));
@@ -334,7 +347,7 @@ fn absolute_normal(path: &Path) -> Result<PathBuf> {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::remove_with_rename;
+    use super::{remove_all_with_rename, remove_with_rename};
     use crate::config::Config;
     use crate::definitions::Reference;
     use crate::release::Release;
@@ -466,5 +479,121 @@ mod tests {
             );
             fixture.assert_installed(fail_at);
         }
+    }
+
+    struct MultiFixture {
+        _temp: tempfile::TempDir,
+        config: Config,
+        manifests: Vec<Vec<u8>>,
+    }
+
+    impl MultiFixture {
+        const VERSIONS: [&'static str; 2] = ["v1.0.0", VERSION];
+
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let config = Config::defaults(&home);
+            std::fs::create_dir_all(&config.references.dir).unwrap();
+            let reference: Reference =
+                serde_yaml::from_str(include_str!("../tests/fixtures/reference.yaml")).unwrap();
+            std::fs::write(
+                config.references.dir.join("hugo.yaml"),
+                serde_yaml::to_string(&reference).unwrap(),
+            )
+            .unwrap();
+
+            let mut manifests = Vec::new();
+            for version in Self::VERSIONS {
+                let release = Release::new(&config, "hugo", version).unwrap();
+                std::fs::create_dir_all(&release.paths.install_dir).unwrap();
+                let mut installed = release.installed.clone();
+                installed.spec.os = "linux".to_owned();
+                installed.spec.arch = "amd64".to_owned();
+                installed.spec.path = home.join("bin").to_string_lossy().into_owned();
+                let manifest = serde_yaml::to_string(&installed).unwrap().into_bytes();
+                std::fs::write(&release.paths.version_file, &manifest).unwrap();
+                std::fs::write(
+                    release.paths.install_dir.join(format!("hugo_{version}")),
+                    format!("binary-{version}"),
+                )
+                .unwrap();
+                manifests.push(manifest);
+            }
+
+            Self {
+                _temp: temp,
+                config,
+                manifests,
+            }
+        }
+
+        fn releases(&self) -> Vec<Release> {
+            Self::VERSIONS
+                .iter()
+                .map(|version| Release::new(&self.config, "hugo", version).unwrap())
+                .collect()
+        }
+
+        fn binary(&self, version: &str) -> PathBuf {
+            self.config
+                .releases
+                .dir
+                .join("hugo")
+                .join(format!("hugo_{version}"))
+        }
+
+        fn manifest(&self, version: &str) -> PathBuf {
+            self.config
+                .releases
+                .dir
+                .join("hugo")
+                .join(format!("{version}.yaml"))
+        }
+
+        fn assert_installed(&self) {
+            for (version, manifest) in Self::VERSIONS.iter().zip(&self.manifests) {
+                assert_eq!(
+                    std::fs::read(self.binary(version)).unwrap(),
+                    format!("binary-{version}").as_bytes()
+                );
+                assert_eq!(std::fs::read(self.manifest(version)).unwrap(), *manifest);
+            }
+            let leftovers: Vec<_> = std::fs::read_dir(self.config.releases.dir.join("hugo"))
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().starts_with(".ri-remove-"))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "staging artifacts remain: {leftovers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn later_version_failure_rolls_back_the_whole_clean() {
+        let fixture = MultiFixture::new();
+        let releases = fixture.releases();
+        let mut calls = 0;
+
+        let result = remove_all_with_rename(&releases, false, |from: &Path, to: &Path| {
+            calls += 1;
+            if calls == 4 {
+                Err(std::io::Error::other("injected later-version failure"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        });
+
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("injected later-version failure")
+        );
+        assert_eq!(calls, 7, "three staged files and three rollbacks");
+        fixture.assert_installed();
     }
 }

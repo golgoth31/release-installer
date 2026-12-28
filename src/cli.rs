@@ -139,12 +139,7 @@ fn clean(config: &Config, args: &CleanArgs) -> Result<String> {
         .into_iter()
         .map(|version| Release::new(config, &args.release, &version))
         .collect::<Result<Vec<_>>>()?;
-    for release in &releases {
-        crate::remove::preflight(release, args.purge)?;
-    }
-    for release in &releases {
-        crate::remove::remove(release, args.purge)?;
-    }
+    crate::remove::remove_all(&releases, args.purge)?;
     Ok(String::new())
 }
 
