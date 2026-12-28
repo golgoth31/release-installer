@@ -1,0 +1,142 @@
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use ri::Error;
+use ri::config::Config;
+
+#[test]
+fn custom_config_does_not_move_the_state_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let custom = home.path().join("custom.yaml");
+    std::fs::write(&custom, "repo: https://example.test/repo\n").unwrap();
+
+    let config = Config::load(Some(&custom), home.path()).unwrap();
+
+    assert_eq!(
+        Config::state_dir(home.path()),
+        home.path().join(".release-installer")
+    );
+    assert_eq!(config.homedir, home.path().join(".release-installer"));
+}
+
+#[test]
+fn missing_explicit_file_returns_invalid_input() {
+    let home = tempfile::tempdir().unwrap();
+    let missing = home.path().join("missing.yaml");
+
+    let error = Config::load(Some(&missing), home.path()).unwrap_err();
+
+    assert!(matches!(error, Error::InvalidInput(_)));
+    assert!(!Config::state_dir(home.path()).exists());
+}
+
+#[test]
+fn missing_default_file_returns_defaults_without_writing() {
+    let home = tempfile::tempdir().unwrap();
+
+    let config = Config::load(None, home.path()).unwrap();
+    let state = home.path().join(".release-installer");
+
+    assert_eq!(config.homedir, state);
+    assert_eq!(
+        config.references.dir,
+        home.path().join(".release-installer/references")
+    );
+    assert_eq!(
+        config.references.repo,
+        "https://github.com/golgoth31/release-installer-definitions"
+    );
+    assert_eq!(
+        config.releases.dir,
+        home.path().join(".release-installer/releases")
+    );
+    assert_eq!(config.binary.dir, PathBuf::from("~/bin"));
+    assert_eq!(
+        config.repo,
+        "https://github.com/golgoth31/release-installer"
+    );
+    assert!(!home.path().join(".release-installer").exists());
+}
+
+#[test]
+fn config_file_overlays_defaults_and_resolves_relative_directories() {
+    let home = tempfile::tempdir().unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config.yaml");
+
+    let config = Config::load(Some(&fixture), home.path()).unwrap();
+    let state = home.path().join(".release-installer");
+
+    assert_eq!(config.homedir, state);
+    assert_eq!(config.references.dir, state.join("custom-references"));
+    assert_eq!(config.references.repo, "https://example.test/definitions");
+    assert_eq!(config.releases.dir, state.join("custom-releases"));
+    assert_eq!(config.binary.dir, PathBuf::from("~/custom-bin"));
+    assert_eq!(config.repo, "https://example.test/custom");
+}
+
+#[test]
+fn absolute_state_directories_are_preserved() {
+    let home = tempfile::tempdir().unwrap();
+    let custom = home.path().join("custom.yaml");
+    let references = home.path().join("absolute-references");
+    let releases = home.path().join("absolute-releases");
+    std::fs::write(
+        &custom,
+        format!(
+            "references:\n  dir: {}\nreleases:\n  dir: {}\nbinary:\n  dir: relative-bin\n",
+            references.display(),
+            releases.display()
+        ),
+    )
+    .unwrap();
+
+    let config = Config::load(Some(&custom), home.path()).unwrap();
+
+    assert_eq!(config.references.dir, references);
+    assert_eq!(config.releases.dir, releases);
+    assert_eq!(config.binary.dir, PathBuf::from("relative-bin"));
+}
+
+#[test]
+fn write_default_creates_the_selected_parent_with_private_permissions() {
+    let home = tempfile::tempdir().unwrap();
+    let selected = home.path().join("nested/state/release-installer.yaml");
+
+    Config::write_default(&selected, home.path()).unwrap();
+
+    assert!(selected.is_file());
+    assert_eq!(
+        std::fs::metadata(&selected).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let loaded = Config::load(Some(&selected), home.path()).unwrap();
+    assert_eq!(loaded.homedir, home.path().join(".release-installer"));
+    assert_eq!(
+        loaded.references.dir,
+        home.path().join(".release-installer/references")
+    );
+    assert_eq!(
+        loaded.releases.dir,
+        home.path().join(".release-installer/releases")
+    );
+}
+
+#[test]
+fn atomic_write_replaces_contents_and_applies_the_requested_mode() {
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("private/nested/value.txt");
+    std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    std::fs::write(&destination, b"old contents").unwrap();
+
+    ri::fsutil::atomic_write(&destination, b"new contents", 0o640).unwrap();
+
+    assert_eq!(std::fs::read(&destination).unwrap(), b"new contents");
+    assert_eq!(
+        std::fs::metadata(&destination)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o640
+    );
+}
