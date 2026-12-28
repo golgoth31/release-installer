@@ -1,0 +1,106 @@
+use std::path::{Path, PathBuf};
+
+use walkdir::WalkDir;
+
+use crate::config::Config;
+use crate::definitions::{
+    InstalledRelease, InstalledReleaseSpec, Metadata, Reference, load_installed, load_reference,
+    myself_reference,
+};
+use crate::fsutil::ensure_within;
+use crate::{Error, Result};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleasePaths {
+    pub install_dir: PathBuf,
+    pub version_file: PathBuf,
+    pub default_file: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct Release {
+    pub reference: Reference,
+    pub installed: InstalledRelease,
+    pub paths: ReleasePaths,
+}
+
+impl Release {
+    pub fn new(config: &Config, name: &str, version: &str) -> Result<Self> {
+        let install_dir = ensure_within(&config.releases.dir, Path::new(name))?;
+        let version_file = ensure_within(&install_dir, Path::new(&format!("{version}.yaml")))?;
+        let default_file = ensure_within(&install_dir, Path::new("default"))?;
+        let reference = if name == "myself" {
+            myself_reference(config)
+        } else {
+            let reference_file =
+                ensure_within(&config.references.dir, Path::new(&format!("{name}.yaml")))?;
+            load_reference(&reference_file)?
+        };
+        let installed = InstalledRelease {
+            api_version: "release/v1".to_owned(),
+            kind: "Release".to_owned(),
+            metadata: Metadata {
+                name: name.to_owned(),
+                web: String::new(),
+            },
+            spec: InstalledReleaseSpec {
+                version: version.to_owned(),
+                os: String::new(),
+                arch: String::new(),
+                path: String::new(),
+                binary: reference.spec.file.binary.clone(),
+                default: false,
+            },
+        };
+
+        Ok(Self {
+            reference,
+            installed,
+            paths: ReleasePaths {
+                install_dir,
+                version_file,
+                default_file,
+            },
+        })
+    }
+
+    pub fn load(config: &Config, name: &str, version: &str) -> Result<Self> {
+        let release = Self::new(config, name, version)?;
+        let installed = load_installed(&release.paths.version_file)?;
+        Ok(Self {
+            installed,
+            ..release
+        })
+    }
+
+    pub fn default_version(&self) -> Result<Option<String>> {
+        match std::fs::read_to_string(&self.paths.default_file) {
+            Ok(version) => Ok(Some(version)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(Error::Io(error)),
+        }
+    }
+
+    pub fn list_versions(&self) -> Result<Vec<String>> {
+        let mut versions = Vec::new();
+        if !self.paths.install_dir.is_dir() {
+            return Ok(versions);
+        }
+        for entry in WalkDir::new(&self.paths.install_dir) {
+            let entry = entry.map_err(|error| Error::InvalidInput(error.to_string()))?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy();
+            if name == "default" {
+                continue;
+            }
+            if let Some(version) = name.strip_suffix(".yaml") {
+                versions.push(version.to_owned());
+            }
+        }
+        versions.sort();
+        versions.dedup();
+        Ok(versions)
+    }
+}

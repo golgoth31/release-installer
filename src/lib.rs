@@ -4,5 +4,7 @@ pub mod config;
 pub mod definitions;
 pub mod error;
 pub mod fsutil;
+pub mod release;
+pub mod template;
 
 pub use error::{Error, Result};
