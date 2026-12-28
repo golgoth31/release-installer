@@ -26,14 +26,17 @@ pub struct Release {
 
 impl Release {
     pub fn new(config: &Config, name: &str, version: &str) -> Result<Self> {
-        let install_dir = ensure_within(&config.releases.dir, Path::new(name))?;
-        let version_file = ensure_within(&install_dir, Path::new(&format!("{version}.yaml")))?;
-        let default_file = ensure_within(&install_dir, Path::new("default"))?;
+        ensure_within(&config.releases.dir, Path::new(name))?;
+        let install_dir = config.releases.dir.join(name);
+        ensure_within(&install_dir, Path::new(&format!("{version}.yaml")))?;
+        let version_file = install_dir.join(format!("{version}.yaml"));
+        ensure_within(&install_dir, Path::new("default"))?;
+        let default_file = install_dir.join("default");
         let reference = if name == "myself" {
             myself_reference(config)
         } else {
-            let reference_file =
-                ensure_within(&config.references.dir, Path::new(&format!("{name}.yaml")))?;
+            ensure_within(&config.references.dir, Path::new(&format!("{name}.yaml")))?;
+            let reference_file = config.references.dir.join(format!("{name}.yaml"));
             load_reference(&reference_file)?
         };
         let installed = InstalledRelease {

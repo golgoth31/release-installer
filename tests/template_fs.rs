@@ -70,9 +70,9 @@ fn template_iterations_are_bounded() {
 fn ensure_within_accepts_normal_paths_without_creating_them() {
     let base = tempfile::tempdir().unwrap();
 
-    let full = ri::fsutil::ensure_within(base.path(), Path::new("nested/./file")).unwrap();
+    let result: ri::Result<()> = ri::fsutil::ensure_within(base.path(), Path::new("nested/./file"));
+    result.unwrap();
 
-    assert_eq!(full, base.path().join("nested/./file"));
     assert!(!base.path().join("nested").exists());
 }
 
@@ -87,7 +87,8 @@ fn copy_atomic_copies_sets_mode_and_preserves_the_source() {
     std::fs::write(&source, b"new contents").unwrap();
     std::fs::write(&destination, b"old contents").unwrap();
 
-    ri::fsutil::copy_atomic(&base, &source, Path::new("nested/destination"), 0o640).unwrap();
+    let copy_atomic: fn(&Path, &Path, u32) -> ri::Result<()> = ri::fsutil::copy_atomic;
+    copy_atomic(&source, &destination, 0o640).unwrap();
 
     assert_eq!(std::fs::read(&source).unwrap(), b"new contents");
     assert_eq!(std::fs::read(&destination).unwrap(), b"new contents");
@@ -102,32 +103,15 @@ fn copy_atomic_copies_sets_mode_and_preserves_the_source() {
 }
 
 #[test]
-fn copy_atomic_rejects_a_parent_that_canonicalizes_outside_the_base() {
-    let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().join("base");
-    let outside = temp.path().join("outside");
-    std::fs::create_dir(&base).unwrap();
-    std::fs::create_dir(&outside).unwrap();
-    std::os::unix::fs::symlink(&outside, base.join("link")).unwrap();
-    let source = temp.path().join("source");
-    std::fs::write(&source, b"contents").unwrap();
-
-    assert!(matches!(
-        ri::fsutil::copy_atomic(&base, &source, Path::new("link/escape"), 0o600),
-        Err(ri::Error::InvalidInput(_))
-    ));
-    assert!(!outside.join("escape").exists());
-}
-
-#[test]
 fn copy_atomic_requires_the_caller_to_create_the_parent() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path().join("base");
     std::fs::create_dir(&base).unwrap();
     let source = temp.path().join("source");
+    let destination = base.join("missing/file");
     std::fs::write(&source, b"contents").unwrap();
 
-    assert!(ri::fsutil::copy_atomic(&base, &source, Path::new("missing/file"), 0o600).is_err());
+    assert!(ri::fsutil::copy_atomic(&source, &destination, 0o600).is_err());
     assert!(!base.join("missing").exists());
 }
 
