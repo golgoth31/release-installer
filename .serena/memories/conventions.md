@@ -1,11 +1,9 @@
 # Conventions
 
-- New cobra commands: file in `cmd/`, `rootCmd.AddCommand` in `init()`, reuse package-level `conf`/`out`.
-- `//nolint:exhaustivestruct` is common on cobra commands and proto literals.
-- Errors: mix of `%w` wrapping and `logger.StdLog.Fatal()`. Match the surrounding package.
-- Logging import alias: `logger "github.com/golgoth31/release-installer/pkg/log"`.
-- YAML install/reference docs use `apiVersion`/`kind`/`metadata`/`spec` (see `exemple.yaml`, `proto/`).
-- Generated protobuf: edit `proto/*.proto`, regenerate, never patch `pkg/proto/**/*.pb.go` by hand.
-- Tests live next to packages (`*_test.go`), not under `tests/unit`. Ginkgo suites use dot-imports.
-- Version injection: GoReleaser sets `configs.Version`, `configs.Date`, `configs.BuiltBy`. Makefile `build_local` still references `configs.BuildDate` and `configs.GitCommit`, which do not exist on `configs`.
-- Do not treat `AGENTS.md` layout (`internal/controller`, testify, bubbletea MVU) as the real architecture.
+- Keep each Rust module focused on one responsibility and preserve public signatures unless a task explicitly changes them.
+- Return `Result` with contextual errors; do not panic on user input.
+- Validate paths before I/O and use staging, atomic writes, backups, and rollback for mutations.
+- Tests live under `tests/` and in module `#[cfg(test)]` units; use temporary directories and local HTTP servers.
+- YAML definitions use `apiVersion`/`kind`/`metadata`/`spec`; JSON migration is explicit and tested.
+- Release metadata uses `RI_VERSION`, `RI_BUILD_DATE`, and `RI_BUILT_BY`; release-please uses `release-type: rust`.
+- Do not treat the generic `AGENTS.md` layout as the actual architecture; trust the current Rust code.

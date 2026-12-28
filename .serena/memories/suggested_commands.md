@@ -2,18 +2,18 @@
 
 From repo root:
 
-- Tests: `go test -v ./...` or `make test`
-- Local binary: `make build_local` -> `./ri` (ldflags in Makefile)
-- Run: `go run main.go --help` or `make run` (runs `go mod tidy` first)
-- Format: `gofmt -w` / `goimports` on touched `.go` files
-- Lint: `golangci-lint run` (Makefile `lint` target is commented out)
-- Proto: `make build_proto` (needs Docker)
-- Release snapshot locally: `goreleaser release --snapshot --clean` if goreleaser is installed
-- Releases: push to `master` runs release-please; merge the release PR to tag and let GoReleaser publish binaries. Config: `release-please-config.json`, `.release-please-manifest.json`.
+- Tests: `cargo test --all-targets`
+- Build: `cargo build --release`
+- Run: `cargo run -- --help` or `cargo run -- <command>`
+- Format: `cargo fmt --all`
+- Lint: `cargo clippy --all-targets -- -D warnings`
+- Artifacts: `make artifacts` (requires the relevant target toolchains; Linux cross-builds may need Zig or `cross`).
+- Releases: pushing to `master` runs release-please; merging the release PR creates a tag and the Rust workflow builds and publishes artifacts. Config: `release-please-config.json`, `.release-please-manifest.json`.
+- Serena: launch through `uvx --from git+https://github.com/oraios/serena serena ...`; OpenCode uses local stdio with `codemode: false`.
 
 Darwin:
 
-- Makefile checksums use `sha256sum`; on macOS use `shasum -a 256` if running those artifact targets by hand.
-- `date -u +'%Y-%m-%dT%H:%M:%SZ'` in the Makefile works on Darwin.
+- Use `shasum -a 256` when `sha256sum` is unavailable.
+- `date -u +'%Y-%m-%dT%H:%M:%SZ'` works on Darwin.
 
-Installed CLI home: `~/.release-installer/`. Config flag: `--config`.
+Installed CLI home: `$HOME/.release-installer/`; configuration flag: `--config`.
