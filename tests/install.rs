@@ -447,6 +447,108 @@ async fn unmanaged_symlink_inside_the_install_dir_is_refused() {
 }
 
 #[tokio::test]
+async fn broken_planned_target_without_binary_or_manifest_is_refused() {
+    let server = httpmock::MockServer::start_async().await;
+    mock_asset(&server, 200, b"new-binary").await;
+    let fixture = Fixture::new(&server.base_url());
+    let mut release = fixture.release();
+    std::fs::create_dir_all(&release.paths.install_dir).unwrap();
+    std::fs::create_dir_all(fixture.home.join("bin")).unwrap();
+    let target = fixture.versioned_binary(&release);
+    let link = fixture.home.join("bin/hugo");
+    symlink(&target, &link).unwrap();
+    assert!(!target.exists());
+    assert!(!release.paths.version_file.exists());
+    let mut options = fixture.options();
+    options.default = true;
+
+    let error = install(&mut release, &options, &fixture.home)
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("unmanaged"), "{error}");
+    assert_eq!(std::fs::read_link(link).unwrap(), target);
+    assert!(!target.exists());
+    assert!(!release.paths.version_file.exists());
+}
+
+#[tokio::test]
+async fn nested_binary_prefix_without_exact_versioned_path_is_refused() {
+    let server = httpmock::MockServer::start_async().await;
+    mock_asset(&server, 200, b"new-binary").await;
+    let fixture = Fixture::new(&server.base_url());
+    let mut release = fixture.release();
+    let nested = release.paths.install_dir.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(fixture.home.join("bin")).unwrap();
+    let target = nested.join("hugo_v9.9.9");
+    std::fs::write(&target, b"do-not-touch").unwrap();
+    let link = fixture.home.join("bin/hugo");
+    symlink(&target, &link).unwrap();
+    let mut options = fixture.options();
+    options.default = true;
+
+    let error = install(&mut release, &options, &fixture.home)
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("unmanaged"), "{error}");
+    assert_eq!(std::fs::read_link(link).unwrap(), target);
+    assert_eq!(std::fs::read(target).unwrap(), b"do-not-touch");
+    assert!(!release.paths.version_file.exists());
+}
+
+#[tokio::test]
+async fn existing_canonical_binary_at_the_exact_planned_path_is_managed() {
+    let server = httpmock::MockServer::start_async().await;
+    mock_asset(&server, 200, b"new-binary").await;
+    let fixture = Fixture::new(&server.base_url());
+    let mut release = fixture.release();
+    std::fs::create_dir_all(&release.paths.install_dir).unwrap();
+    std::fs::create_dir_all(fixture.home.join("bin")).unwrap();
+    let target = fixture.versioned_binary(&release);
+    std::fs::write(&target, b"known-good-binary").unwrap();
+    let link = fixture.home.join("bin/hugo");
+    symlink(&target, &link).unwrap();
+    let mut options = fixture.options();
+    options.default = true;
+
+    install(&mut release, &options, &fixture.home)
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read_link(link).unwrap(), target);
+    assert_eq!(std::fs::read(target).unwrap(), b"new-binary");
+    assert!(release.paths.version_file.is_file());
+}
+
+#[tokio::test]
+async fn existing_canonical_previous_version_at_the_expected_parent_is_managed() {
+    let server = httpmock::MockServer::start_async().await;
+    mock_asset(&server, 200, b"new-binary").await;
+    let fixture = Fixture::new(&server.base_url());
+    let mut release = fixture.release();
+    std::fs::create_dir_all(&release.paths.install_dir).unwrap();
+    std::fs::create_dir_all(fixture.home.join("bin")).unwrap();
+    let target = release.paths.install_dir.join("hugo_v0.9.0");
+    std::fs::write(&target, b"known-good-binary").unwrap();
+    let link = fixture.home.join("bin/hugo");
+    symlink(&target, &link).unwrap();
+    let mut options = fixture.options();
+    options.default = true;
+
+    install(&mut release, &options, &fixture.home)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read_link(link).unwrap(),
+        fixture.versioned_binary(&release)
+    );
+    assert_eq!(std::fs::read(target).unwrap(), b"known-good-binary");
+}
+
+#[tokio::test]
 async fn non_symlink_at_the_default_link_is_refused() {
     let server = httpmock::MockServer::start_async().await;
     let fixture = Fixture::new(&server.base_url());
@@ -565,6 +667,41 @@ async fn install_cli_dispatches_and_prints_success_only_after_installation() {
     mock.assert_async().await;
 }
 
+#[tokio::test]
+async fn install_cli_uses_functional_host_os_and_arch_defaults() {
+    let server = httpmock::MockServer::start_async().await;
+    let os = expected_host_os();
+    let arch = expected_manifest_arch();
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path(format!("/{VERSION}/hugo_{VERSION}_{os}_{arch}"));
+            then.status(200).body(b"host-default-binary".as_slice());
+        })
+        .await;
+    let fixture = Fixture::new(&server.base_url());
+    let release = fixture.release();
+
+    fixture
+        .command()
+        .args(["install", "hugo", "--version", VERSION])
+        .arg("--path")
+        .arg(fixture.home.join("bin"))
+        .assert()
+        .success()
+        .stdout("Release installed\n")
+        .stderr("");
+
+    let installed = load_installed(&release.paths.version_file).unwrap();
+    assert_eq!(installed.spec.os, os);
+    assert_eq!(installed.spec.arch, arch);
+    assert_eq!(
+        std::fs::read(fixture.versioned_binary(&release)).unwrap(),
+        b"host-default-binary"
+    );
+    mock.assert_async().await;
+}
+
 #[test]
 fn install_cli_preserves_short_flags_and_defaults() {
     let cli = ri::cli::Cli::try_parse_from([
@@ -588,15 +725,8 @@ fn install_cli_preserves_short_flags_and_defaults() {
     let cli = ri::cli::Cli::try_parse_from(["ri", "install", "hugo", "-v", VERSION]).unwrap();
     match cli.command {
         ri::cli::Commands::Install(args) => {
-            assert_eq!(args.os, std::env::consts::OS);
-            let expected_arch = match std::env::consts::ARCH {
-                "x86_64" => "amd64",
-                "aarch64" => "arm64",
-                "x86" => "386",
-                "arm" => "arm",
-                other => other,
-            };
-            assert_eq!(args.arch, expected_arch);
+            assert_eq!(args.os, expected_host_os());
+            assert_eq!(args.arch, expected_host_arch());
             assert_eq!(args.path, PathBuf::from("~/bin"));
             assert!(!args.default);
             assert!(!args.force);
@@ -706,4 +836,30 @@ fn write_odc_entry(buffer: &mut Vec<u8>, name: &str, contents: &[u8], mode: u32)
 
 fn octal(value: u64, width: usize) -> String {
     format!("{value:0width$o}", width = width)
+}
+
+fn expected_host_os() -> String {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    }
+    .to_owned()
+}
+
+fn expected_host_arch() -> String {
+    match std::env::consts::ARCH {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        "x86" => "386",
+        "arm" => "arm",
+        other => other,
+    }
+    .to_owned()
+}
+
+fn expected_manifest_arch() -> String {
+    match expected_host_arch().as_str() {
+        "arm" => "armv7".to_owned(),
+        other => other.to_owned(),
+    }
 }

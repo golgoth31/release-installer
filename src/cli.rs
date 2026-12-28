@@ -39,7 +39,7 @@ pub struct InstallArgs {
     pub release: String,
     #[arg(short = 'v', long)]
     pub version: String,
-    #[arg(short = 'o', long, default_value_t = std::env::consts::OS.to_owned())]
+    #[arg(short = 'o', long, default_value_t = default_os())]
     pub os: String,
     #[arg(short = 'a', long, default_value_t = default_arch())]
     pub arch: String,
@@ -49,6 +49,14 @@ pub struct InstallArgs {
     pub default: bool,
     #[arg(short = 'f', long)]
     pub force: bool,
+}
+
+fn default_os() -> String {
+    match std::env::consts::OS {
+        "macos" => "darwin",
+        other => other,
+    }
+    .to_owned()
 }
 
 fn default_arch() -> String {

@@ -24,14 +24,12 @@ pub struct InstallOptions {
 
 pub async fn install(release: &mut Release, options: &InstallOptions, home: &Path) -> Result<()> {
     let plan = InstallPlan::new(release, options, home)?;
-    let default_state = if options.default {
-        Some(DefaultState::capture(&plan, home)?)
-    } else {
-        None
-    };
+    if options.default {
+        validate_default_destination(&plan, home)?;
+    }
 
     if !options.force && plan.binary_destination.is_file() && plan.manifest_destination.is_file() {
-        release.installed = reuse_existing(&plan, default_state.as_ref(), home)?;
+        release.installed = reuse_existing(&plan, options.default, home)?;
         return Ok(());
     }
 
@@ -85,8 +83,8 @@ pub async fn install(release: &mut Release, options: &InstallOptions, home: &Pat
         &plan.manifest_destination,
     )?;
 
-    if let Some(state) = default_state
-        && let Err(error) = activate_default(&plan, home, &state)
+    if options.default
+        && let Err(error) = activate_default(&plan, home)
     {
         return Err(pending.fail_and_rollback(error));
     }
@@ -98,17 +96,17 @@ pub async fn install(release: &mut Release, options: &InstallOptions, home: &Pat
 
 fn reuse_existing(
     plan: &InstallPlan,
-    default_state: Option<&DefaultState>,
+    default_requested: bool,
     home: &Path,
 ) -> Result<InstalledRelease> {
     let mut installed = crate::definitions::load_installed(&plan.manifest_destination)?;
-    let Some(state) = default_state else {
+    if !default_requested {
         return Ok(installed);
-    };
+    }
 
     if installed.spec.default {
         create_link_parent(plan)?;
-        activate_default(plan, home, state)?;
+        activate_default(plan, home)?;
         return Ok(installed);
     }
 
@@ -127,7 +125,7 @@ fn reuse_existing(
         &staged_manifest,
         &plan.manifest_destination,
     )?;
-    if let Err(error) = activate_default(plan, home, state) {
+    if let Err(error) = activate_default(plan, home) {
         return Err(pending.fail_and_rollback(error));
     }
     pending.commit();
@@ -507,38 +505,30 @@ fn ensure_rename_destination(base: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-struct DefaultState {
-    link_target: Option<PathBuf>,
-}
-
-impl DefaultState {
-    fn capture(plan: &InstallPlan, home: &Path) -> Result<Self> {
-        let link_target = match std::fs::symlink_metadata(&plan.link_destination) {
-            Ok(metadata) if !metadata.file_type().is_symlink() => {
+fn validate_default_destination(plan: &InstallPlan, home: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(&plan.link_destination) {
+        Ok(metadata) if !metadata.file_type().is_symlink() => {
+            return Err(Error::InvalidInput(format!(
+                "default link {} is not a symlink",
+                plan.link_destination.display()
+            )));
+        }
+        Ok(_) => {
+            let target = std::fs::read_link(&plan.link_destination)?;
+            if !link_is_managed(plan, home, &plan.link_destination, &target)? {
                 return Err(Error::InvalidInput(format!(
-                    "default link {} is not a symlink",
+                    "unmanaged default link: {}",
                     plan.link_destination.display()
                 )));
             }
-            Ok(_) => {
-                let target = std::fs::read_link(&plan.link_destination)?;
-                if !link_is_managed(plan, home, &plan.link_destination, &target)? {
-                    return Err(Error::InvalidInput(format!(
-                        "unmanaged default link: {}",
-                        plan.link_destination.display()
-                    )));
-                }
-                Some(target)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(Error::Io(error)),
-        };
-        match std::fs::read(&plan.default_file) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(Error::Io(error)),
         }
-        Ok(Self { link_target })
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(Error::Io(error)),
+    }
+    match std::fs::read(&plan.default_file) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::Io(error)),
     }
 }
 
@@ -547,11 +537,7 @@ fn link_is_managed(plan: &InstallPlan, home: &Path, link: &Path, target: &Path) 
         Error::InvalidInput(format!("default link has no parent: {}", link.display()))
     })?;
     let resolved = absolute_normal(&parent.join(target))?;
-    let install_dir = absolute_normal(&plan.install_dir)?;
-    if resolved == absolute_normal(&plan.binary_destination)? {
-        return Ok(true);
-    }
-    if is_versioned_binary(plan, &resolved, &install_dir)? {
+    if canonical_binary_at_versioned_path(plan, &resolved)? {
         return Ok(true);
     }
 
@@ -613,55 +599,213 @@ fn absolute_normal(path: &Path) -> Result<PathBuf> {
     Ok(normalized)
 }
 
-fn is_versioned_binary(plan: &InstallPlan, resolved: &Path, install_dir: &Path) -> Result<bool> {
-    if !resolved.starts_with(install_dir) {
+fn canonical_binary_at_versioned_path(plan: &InstallPlan, resolved: &Path) -> Result<bool> {
+    let Some(parent) = plan.binary_destination.parent() else {
+        return Ok(false);
+    };
+    let Some(binary_name) = Path::new(&plan.binary_name)
+        .file_name()
+        .and_then(OsStr::to_str)
+    else {
+        return Ok(false);
+    };
+    let Some(name) = resolved.file_name().and_then(OsStr::to_str) else {
+        return Ok(false);
+    };
+    let prefix = format!("{binary_name}_");
+    let Some(version) = name.strip_prefix(&prefix) else {
+        return Ok(false);
+    };
+    if version.is_empty() || version.ends_with(".yaml") {
         return Ok(false);
     }
-    let canonical_install = match install_dir.canonicalize() {
+
+    let canonical_install = match plan.install_dir.canonicalize() {
         Ok(path) => path,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(Error::Io(error)),
     };
+    let canonical_parent = match parent.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(Error::Io(error)),
+    };
+    if !canonical_parent.starts_with(&canonical_install) {
+        return Ok(false);
+    }
+    let expected = canonical_parent.join(name);
     let canonical_target = match resolved.canonicalize() {
         Ok(path) => path,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(Error::Io(error)),
     };
-    if !canonical_target.starts_with(&canonical_install) || !canonical_target.is_file() {
-        return Ok(false);
-    }
-    let Some(binary_name) = Path::new(&plan.binary_name).file_name() else {
-        return Ok(false);
-    };
-    let prefix = format!("{}_", binary_name.to_string_lossy());
-    let Some(name) = resolved.file_name().and_then(OsStr::to_str) else {
-        return Ok(false);
-    };
-    Ok(name
-        .strip_prefix(&prefix)
-        .is_some_and(|version| !version.is_empty() && !version.ends_with(".yaml")))
+    Ok(canonical_target == expected && canonical_target.is_file())
 }
 
-fn activate_default(plan: &InstallPlan, home: &Path, state: &DefaultState) -> Result<()> {
-    ensure_link_still_managed(plan, home)?;
-    replace_link(&plan.link_destination, &plan.binary_destination)?;
-    if let Err(error) = atomic_write(&plan.default_file, plan.version.as_bytes(), MANIFEST_MODE) {
-        let rollback = match &state.link_target {
-            Some(target) => replace_link(&plan.link_destination, target),
-            None => match std::fs::remove_file(&plan.link_destination) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(Error::Io(error)),
+fn activate_default(plan: &InstallPlan, home: &Path) -> Result<()> {
+    #[cfg(test)]
+    if let Some(faults) = default_faults() {
+        return activate_default_with_io(
+            plan,
+            home,
+            move |path, bytes, mode| {
+                if faults.fail_default_file_write {
+                    Err(Error::Io(std::io::Error::other(
+                        "injected default-file write failure",
+                    )))
+                } else {
+                    atomic_write(path, bytes, mode)
+                }
             },
-        };
-        if let Err(rollback) = rollback {
-            return Err(Error::InvalidInput(format!(
-                "default activation failed: {error}; link rollback failed: {rollback}"
-            )));
-        }
-        return Err(error);
+            move |backup, link| {
+                if faults.fail_link_restore {
+                    Err(Error::Io(std::io::Error::other(
+                        "injected link restoration failure",
+                    )))
+                } else {
+                    backup.restore(link)
+                }
+            },
+        );
     }
+
+    activate_default_with_io(plan, home, atomic_write, |backup, link| {
+        backup.restore(link)
+    })
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct DefaultFaults {
+    fail_default_file_write: bool,
+    fail_link_restore: bool,
+}
+
+#[cfg(test)]
+static DEFAULT_FAULTS: std::sync::Mutex<Option<DefaultFaults>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+static DEFAULT_FAULT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[cfg(test)]
+fn default_faults() -> Option<DefaultFaults> {
+    *DEFAULT_FAULTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn activate_default_with_io<W, R>(
+    plan: &InstallPlan,
+    home: &Path,
+    mut write_default: W,
+    mut restore_link: R,
+) -> Result<()>
+where
+    W: FnMut(&Path, &[u8], u32) -> Result<()>,
+    R: FnMut(&LinkBackup, &Path) -> Result<()>,
+{
+    ensure_link_still_managed(plan, home)?;
+    let backup = LinkBackup::capture(&plan.link_destination)?;
+    if let Err(error) = replace_link(&plan.link_destination, &plan.binary_destination) {
+        return Err(finish_link_activation(
+            error,
+            &backup,
+            &plan.link_destination,
+            &mut restore_link,
+        ));
+    }
+    if let Err(error) = write_default(&plan.default_file, plan.version.as_bytes(), MANIFEST_MODE) {
+        return Err(finish_link_activation(
+            error,
+            &backup,
+            &plan.link_destination,
+            &mut restore_link,
+        ));
+    }
+    backup.cleanup();
     Ok(())
+}
+
+fn finish_link_activation<R>(
+    operation: Error,
+    backup: &LinkBackup,
+    link: &Path,
+    restore_link: &mut R,
+) -> Error
+where
+    R: FnMut(&LinkBackup, &Path) -> Result<()>,
+{
+    match restore_link(backup, link) {
+        Ok(()) => {
+            backup.cleanup();
+            operation
+        }
+        Err(rollback) => Error::InvalidInput(format!(
+            "default link activation failed: {operation}; link rollback failed: {rollback}; previous link state preserved at {}",
+            backup.directory.display()
+        )),
+    }
+}
+
+struct LinkBackup {
+    directory: PathBuf,
+    previous_link: PathBuf,
+    had_previous: bool,
+}
+
+impl LinkBackup {
+    fn capture(link: &Path) -> Result<Self> {
+        let parent = link.parent().ok_or_else(|| {
+            Error::InvalidInput(format!("default link has no parent: {}", link.display()))
+        })?;
+        let directory = tempfile::Builder::new()
+            .prefix(".ri-link-backup-")
+            .tempdir_in(parent)?
+            .keep();
+        let previous_link = directory.join("previous-link");
+        let captured = (|| match std::fs::symlink_metadata(link) {
+            Ok(metadata) if !metadata.file_type().is_symlink() => Err(Error::InvalidInput(
+                format!("default link {} is not a symlink", link.display()),
+            )),
+            Ok(_) => {
+                let target = std::fs::read_link(link)?;
+                std::os::unix::fs::symlink(target, &previous_link)?;
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::write(directory.join("absent"), b"absent")?;
+                Ok(false)
+            }
+            Err(error) => Err(Error::Io(error)),
+        })();
+        match captured {
+            Ok(had_previous) => Ok(Self {
+                directory,
+                previous_link,
+                had_previous,
+            }),
+            Err(error) => {
+                let _ = std::fs::remove_dir_all(&directory);
+                Err(error)
+            }
+        }
+    }
+
+    fn restore(&self, link: &Path) -> Result<()> {
+        if self.had_previous {
+            std::fs::rename(&self.previous_link, link)?;
+        } else {
+            match std::fs::remove_file(link) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(Error::Io(error)),
+            }
+        }
+        Ok(())
+    }
+
+    fn cleanup(&self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
 }
 
 fn ensure_link_still_managed(plan: &InstallPlan, home: &Path) -> Result<()> {
@@ -986,7 +1130,13 @@ fn symlink_exists(path: &Path) -> Result<bool> {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::PendingSwap;
+    use super::{
+        DEFAULT_FAULT_TEST_LOCK, DEFAULT_FAULTS, DefaultFaults, InstallOptions, PendingSwap,
+        install,
+    };
+    use crate::config::Config;
+    use crate::definitions::Reference;
+    use crate::release::Release;
 
     struct SwapFixture {
         _temp: tempfile::TempDir,
@@ -1066,6 +1216,118 @@ mod tests {
             let backups = self.backup_dirs();
             assert!(backups.is_empty(), "backups remain: {backups:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn public_install_reports_persistent_link_backup_on_default_double_fault() {
+        let serial = DEFAULT_FAULT_TEST_LOCK.lock().await;
+        *DEFAULT_FAULTS.lock().unwrap() = Some(DefaultFaults {
+            fail_default_file_write: true,
+            fail_link_restore: true,
+        });
+
+        let server = httpmock::MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/v1.2.3/hugo_v1.2.3_linux_amd64");
+                then.status(200).body(b"new-binary".as_slice());
+            })
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let config = Config::defaults(&home);
+        std::fs::create_dir_all(&config.references.dir).unwrap();
+        let mut reference: Reference =
+            serde_yaml::from_str(include_str!("../tests/fixtures/reference.yaml")).unwrap();
+        reference.spec.file.url = format!("{}/{{{{ .Version }}}}", server.base_url());
+        reference.spec.file.src = "hugo_{{ .Version }}_{{ .Os }}_{{ .Arch }}".to_owned();
+        reference.spec.checksum.check = false;
+        std::fs::write(
+            config.references.dir.join("hugo.yaml"),
+            serde_yaml::to_string(&reference).unwrap(),
+        )
+        .unwrap();
+
+        let old_version = "v0.9.0";
+        let old_release = Release::new(&config, "hugo", old_version).unwrap();
+        std::fs::create_dir_all(&old_release.paths.install_dir).unwrap();
+        let old_binary = old_release
+            .paths
+            .install_dir
+            .join(format!("hugo_{old_version}"));
+        std::fs::write(&old_binary, b"old-binary").unwrap();
+        let mut old_installed = old_release.installed.clone();
+        old_installed.spec.os = "linux".to_owned();
+        old_installed.spec.arch = "amd64".to_owned();
+        old_installed.spec.path = bin.to_string_lossy().into_owned();
+        old_installed.spec.binary = "hugo".to_owned();
+        old_installed.spec.default = true;
+        std::fs::write(
+            &old_release.paths.version_file,
+            serde_yaml::to_string(&old_installed).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(&old_release.paths.default_file, old_version).unwrap();
+        let link = bin.join("hugo");
+        std::os::unix::fs::symlink(&old_binary, &link).unwrap();
+
+        let mut release = Release::new(&config, "hugo", "v1.2.3").unwrap();
+        let new_binary = release.paths.install_dir.join("hugo_v1.2.3");
+        let options = InstallOptions {
+            os: "linux".to_owned(),
+            arch: "amd64".to_owned(),
+            path: bin.clone(),
+            default: true,
+            force: false,
+        };
+        let result = install(&mut release, &options, &home).await;
+        *DEFAULT_FAULTS.lock().unwrap() = None;
+        drop(serial);
+
+        let error = match result {
+            Ok(()) => panic!("default-link double fault unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("injected default-file write failure"),
+            "{message}"
+        );
+        assert!(
+            message.contains("injected link restoration failure"),
+            "{message}"
+        );
+        let backups: Vec<_> = std::fs::read_dir(&bin)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with(".ri-link-backup-"))
+            })
+            .collect();
+        assert_eq!(backups.len(), 1, "previous link state was not persisted");
+        assert!(
+            message.contains(&backups[0].display().to_string()),
+            "error did not report link backup location: {message}"
+        );
+        assert_eq!(
+            std::fs::read_link(backups[0].join("previous-link")).unwrap(),
+            old_binary
+        );
+        assert_eq!(std::fs::read_link(link).unwrap(), new_binary);
+        assert!(!new_binary.exists(), "outer binary rollback did not run");
+        assert!(
+            !release.paths.version_file.exists(),
+            "outer manifest rollback did not run"
+        );
+        assert_eq!(std::fs::read(old_binary).unwrap(), b"old-binary");
+        assert_eq!(
+            std::fs::read_to_string(&release.paths.default_file).unwrap(),
+            old_version
+        );
     }
 
     #[test]
