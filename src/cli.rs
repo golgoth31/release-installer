@@ -135,9 +135,15 @@ fn clean(config: &Config, args: &CleanArgs) -> Result<String> {
         Some(version) => vec![version.clone()],
         None => Release::new(config, &args.release, "")?.list_versions()?,
     };
-    for version in versions {
-        let release = Release::new(config, &args.release, &version)?;
-        crate::remove::remove(&release, args.purge)?;
+    let releases = versions
+        .into_iter()
+        .map(|version| Release::new(config, &args.release, &version))
+        .collect::<Result<Vec<_>>>()?;
+    for release in &releases {
+        crate::remove::preflight(release, args.purge)?;
+    }
+    for release in &releases {
+        crate::remove::remove(release, args.purge)?;
     }
     Ok(String::new())
 }

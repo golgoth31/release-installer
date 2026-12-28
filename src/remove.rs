@@ -5,44 +5,257 @@ use crate::release::{Release, default_link_path, versioned_binary_path};
 use crate::{Error, Result};
 
 pub fn remove(release: &Release, purge: bool) -> Result<()> {
-    let installed = load_installed(&release.paths.version_file)?;
-    validate_manifest(release, &installed)?;
-    validate_absolute_base(&release.paths.install_dir)?;
+    remove_with_rename(release, purge, |from, to| std::fs::rename(from, to))
+}
 
-    let binary_name =
-        crate::template::render(&release.reference.spec.file.binary, &installed.spec)?;
-    let binary = versioned_binary_path(
-        &release.paths.install_dir,
-        &binary_name,
-        &installed.spec.version,
-    )?;
-    if binary_name != installed.spec.binary {
-        return Err(Error::InvalidInput(
-            "reference binary does not match the manifest".to_owned(),
-        ));
-    }
+pub(crate) fn preflight(release: &Release, purge: bool) -> Result<()> {
+    RemovalPlan::new(release, purge).map(|_| ())
+}
 
-    let link_base = PathBuf::from(&installed.spec.path);
-    validate_absolute_base(&link_base)?;
-    let link_name = crate::template::render(&release.reference.spec.file.link, &installed.spec)?;
-    let link = default_link_path(&link_base, &binary_name, &link_name)?;
-
-    let is_default = release.default_version()?.as_deref() == Some(installed.spec.version.as_str());
-    if is_default && !purge {
-        return Err(Error::InvalidInput("release is default".to_owned()));
+fn remove_with_rename<F>(release: &Release, purge: bool, mut rename: F) -> Result<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let plan = RemovalPlan::new(release, purge)?;
+    let mut transaction = RemovalTransaction::new(plan.targets)?;
+    for index in 0..transaction.files.len() {
+        if let Err(error) = transaction.stage(index, &mut rename) {
+            return Err(transaction.rollback(error, &mut rename));
+        }
     }
-    let purge_default = is_default && purge;
-    if purge_default {
-        ensure_managed_link(&link, &binary)?;
-    }
-
-    remove_binary(&binary)?;
-    if purge_default {
-        std::fs::remove_file(&link)?;
-        std::fs::remove_file(&release.paths.default_file)?;
-    }
-    std::fs::remove_file(&release.paths.version_file)?;
     Ok(())
+}
+
+struct RemovalPlan {
+    targets: Vec<RemovalTarget>,
+}
+
+impl RemovalPlan {
+    fn new(release: &Release, purge: bool) -> Result<Self> {
+        let installed = load_installed(&release.paths.version_file)?;
+        validate_manifest(release, &installed)?;
+        validate_absolute_base(&release.paths.install_dir)?;
+
+        let binary_name =
+            crate::template::render(&release.reference.spec.file.binary, &installed.spec)?;
+        let binary = versioned_binary_path(
+            &release.paths.install_dir,
+            &binary_name,
+            &installed.spec.version,
+        )?;
+        if binary_name != installed.spec.binary {
+            return Err(Error::InvalidInput(
+                "reference binary does not match the manifest".to_owned(),
+            ));
+        }
+
+        let link_base = PathBuf::from(&installed.spec.path);
+        validate_absolute_base(&link_base)?;
+        let link_name =
+            crate::template::render(&release.reference.spec.file.link, &installed.spec)?;
+        let link = default_link_path(&link_base, &binary_name, &link_name)?;
+
+        let is_default =
+            release.default_version()?.as_deref() == Some(installed.spec.version.as_str());
+        if is_default && !purge {
+            return Err(Error::InvalidInput("release is default".to_owned()));
+        }
+        let purge_default = is_default && purge;
+
+        let mut targets = Vec::new();
+        add_target(&mut targets, &binary, &release.paths.install_dir, true)?;
+        if purge_default {
+            add_target(&mut targets, &link, &link_base, false)?;
+            add_target(
+                &mut targets,
+                &release.paths.default_file,
+                &release.paths.install_dir,
+                false,
+            )?;
+        }
+        add_target(
+            &mut targets,
+            &release.paths.version_file,
+            &release.paths.install_dir,
+            false,
+        )?;
+        if purge_default {
+            ensure_managed_link(&link, &binary)?;
+        }
+
+        Ok(Self { targets })
+    }
+}
+
+struct RemovalTarget {
+    path: PathBuf,
+    root: PathBuf,
+}
+
+fn add_target(
+    targets: &mut Vec<RemovalTarget>,
+    path: &Path,
+    root: &Path,
+    missing_ok: bool,
+) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_dir() {
+                return Err(Error::InvalidInput(format!(
+                    "removal destination is a directory: {}",
+                    path.display()
+                )));
+            }
+            ensure_contained(root, path)?;
+            targets.push(RemovalTarget {
+                path: path.to_path_buf(),
+                root: root.to_path_buf(),
+            });
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && missing_ok => {
+            ensure_missing_target_contained(root, path)?;
+            Ok(())
+        }
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
+fn ensure_missing_target_contained(root: &Path, path: &Path) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    match std::fs::symlink_metadata(parent) {
+        Ok(_) => ensure_contained(root, path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
+fn ensure_contained(root: &Path, path: &Path) -> Result<()> {
+    validate_absolute_base(root)?;
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| Error::InvalidInput(format!("path escapes base: {}", path.display())))?;
+    crate::fsutil::ensure_within(root, relative)?;
+    let parent = path.parent().ok_or_else(|| {
+        Error::InvalidInput(format!(
+            "removal destination has no parent: {}",
+            path.display()
+        ))
+    })?;
+    let canonical_root = root.canonicalize()?;
+    let canonical_parent = parent.canonicalize()?;
+    if !canonical_parent.starts_with(&canonical_root) {
+        return Err(Error::InvalidInput(format!(
+            "path escapes base: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+struct StagedFile {
+    target: RemovalTarget,
+    directory: PathBuf,
+    backup: PathBuf,
+    staged: bool,
+}
+
+impl StagedFile {
+    fn new(target: RemovalTarget) -> Result<Self> {
+        let parent = target.path.parent().ok_or_else(|| {
+            Error::InvalidInput(format!(
+                "removal destination has no parent: {}",
+                target.path.display()
+            ))
+        })?;
+        let directory = tempfile::Builder::new()
+            .prefix(".ri-remove-")
+            .tempdir_in(parent)?
+            .keep();
+        let backup = directory.join("previous");
+        Ok(Self {
+            target,
+            directory,
+            backup,
+            staged: false,
+        })
+    }
+}
+
+struct RemovalTransaction {
+    files: Vec<StagedFile>,
+    preserve: bool,
+}
+
+impl RemovalTransaction {
+    fn new(targets: Vec<RemovalTarget>) -> Result<Self> {
+        let mut transaction = Self {
+            files: Vec::new(),
+            preserve: false,
+        };
+        for target in targets {
+            transaction.files.push(StagedFile::new(target)?);
+        }
+        Ok(transaction)
+    }
+
+    fn stage<F>(&mut self, index: usize, rename: &mut F) -> Result<()>
+    where
+        F: FnMut(&Path, &Path) -> std::io::Result<()>,
+    {
+        let file = &mut self.files[index];
+        ensure_contained(&file.target.root, &file.target.path)?;
+        rename(&file.target.path, &file.backup).map_err(Error::Io)?;
+        file.staged = true;
+        Ok(())
+    }
+
+    fn rollback<F>(mut self, operation: Error, rename: &mut F) -> Error
+    where
+        F: FnMut(&Path, &Path) -> std::io::Result<()>,
+    {
+        let mut errors = Vec::new();
+        for file in self.files.iter_mut().rev() {
+            if !file.staged {
+                continue;
+            }
+            let result = ensure_contained(&file.target.root, &file.target.path)
+                .and_then(|_| rename(&file.backup, &file.target.path).map_err(Error::Io));
+            match result {
+                Ok(()) => file.staged = false,
+                Err(error) => errors.push(format!("{}: {error}", file.target.path.display())),
+            }
+        }
+        if errors.is_empty() {
+            return operation;
+        }
+
+        self.preserve = true;
+        let backups = self
+            .files
+            .iter()
+            .filter(|file| file.staged)
+            .map(|file| file.directory.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        Error::InvalidInput(format!(
+            "removal failed: {operation}; rollback failed: {}; previous files preserved at {backups}",
+            errors.join("; ")
+        ))
+    }
+}
+
+impl Drop for RemovalTransaction {
+    fn drop(&mut self) {
+        if self.preserve {
+            return;
+        }
+        for file in &self.files {
+            let _ = std::fs::remove_dir_all(&file.directory);
+        }
+    }
 }
 
 fn validate_manifest(release: &Release, installed: &InstalledRelease) -> Result<()> {
@@ -117,10 +330,141 @@ fn absolute_normal(path: &Path) -> Result<PathBuf> {
     Ok(normalized)
 }
 
-fn remove_binary(path: &Path) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(Error::Io(error)),
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::remove_with_rename;
+    use crate::config::Config;
+    use crate::definitions::Reference;
+    use crate::release::Release;
+
+    const VERSION: &str = "v1.2.3";
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        home: PathBuf,
+        config: Config,
+        manifest_bytes: Vec<u8>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let config = Config::defaults(&home);
+            std::fs::create_dir_all(&config.references.dir).unwrap();
+            let reference: Reference =
+                serde_yaml::from_str(include_str!("../tests/fixtures/reference.yaml")).unwrap();
+            std::fs::write(
+                config.references.dir.join("hugo.yaml"),
+                serde_yaml::to_string(&reference).unwrap(),
+            )
+            .unwrap();
+            let release = Release::new(&config, "hugo", VERSION).unwrap();
+            std::fs::create_dir_all(&release.paths.install_dir).unwrap();
+            std::fs::create_dir_all(home.join("bin")).unwrap();
+            let mut installed = release.installed.clone();
+            installed.spec.os = "linux".to_owned();
+            installed.spec.arch = "amd64".to_owned();
+            installed.spec.path = home.join("bin").to_string_lossy().into_owned();
+            installed.spec.default = true;
+            let manifest_bytes = serde_yaml::to_string(&installed).unwrap().into_bytes();
+            std::fs::write(&release.paths.version_file, &manifest_bytes).unwrap();
+            std::fs::write(
+                release.paths.install_dir.join(format!("hugo_{VERSION}")),
+                b"binary",
+            )
+            .unwrap();
+            std::fs::write(&release.paths.default_file, VERSION).unwrap();
+            std::os::unix::fs::symlink(
+                release.paths.install_dir.join(format!("hugo_{VERSION}")),
+                home.join("bin/hugo"),
+            )
+            .unwrap();
+
+            Self {
+                _temp: temp,
+                home,
+                config,
+                manifest_bytes,
+            }
+        }
+
+        fn release(&self) -> Release {
+            Release::new(&self.config, "hugo", VERSION).unwrap()
+        }
+
+        fn binary(&self) -> PathBuf {
+            self.config
+                .releases
+                .dir
+                .join("hugo")
+                .join(format!("hugo_{VERSION}"))
+        }
+
+        fn manifest(&self) -> PathBuf {
+            self.config
+                .releases
+                .dir
+                .join("hugo")
+                .join(format!("{VERSION}.yaml"))
+        }
+
+        fn assert_installed(&self, fail_at: usize) {
+            assert_eq!(std::fs::read(self.binary()).unwrap(), b"binary");
+            assert_eq!(
+                std::fs::read(self.manifest()).unwrap(),
+                self.manifest_bytes,
+                "manifest changed after failure at rename {fail_at}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(self.config.releases.dir.join("hugo/default")).unwrap(),
+                VERSION
+            );
+            assert_eq!(
+                std::fs::read_link(self.home.join("bin/hugo")).unwrap(),
+                self.binary()
+            );
+            for base in [self.config.releases.dir.join("hugo"), self.home.join("bin")] {
+                let leftovers: Vec<_> = std::fs::read_dir(base)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .filter(|name| name.to_string_lossy().starts_with(".ri-remove-"))
+                    .collect();
+                assert!(
+                    leftovers.is_empty(),
+                    "staging artifacts remain after failure at rename {fail_at}: {leftovers:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn late_staging_failures_roll_back_every_previously_staged_file() {
+        for fail_at in 2..=4 {
+            let fixture = Fixture::new();
+            let release = fixture.release();
+            let mut calls = 0;
+
+            let result = remove_with_rename(&release, true, |from: &Path, to: &Path| {
+                calls += 1;
+                if calls == fail_at {
+                    Err(std::io::Error::other("injected late removal failure"))
+                } else {
+                    std::fs::rename(from, to)
+                }
+            });
+
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("injected late removal failure"),
+                "failure at rename {fail_at} was not reported"
+            );
+            fixture.assert_installed(fail_at);
+        }
     }
 }

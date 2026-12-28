@@ -54,6 +54,16 @@ impl Fixture {
     }
 
     fn write_version(&self, version: &str, default: bool) -> Release {
+        self.write_version_with_fields(version, default, "hugo", "")
+    }
+
+    fn write_version_with_fields(
+        &self,
+        version: &str,
+        default: bool,
+        binary: &str,
+        link_name: &str,
+    ) -> Release {
         let release = Release::new(&self.config, "hugo", version).unwrap();
         std::fs::create_dir_all(&release.paths.install_dir).unwrap();
         std::fs::create_dir_all(self.home.join("bin")).unwrap();
@@ -61,21 +71,24 @@ impl Fixture {
         installed.spec.os = "linux".to_owned();
         installed.spec.arch = "amd64".to_owned();
         installed.spec.path = self.home.join("bin").to_string_lossy().into_owned();
-        installed.spec.binary = "hugo".to_owned();
+        installed.spec.binary = binary.to_owned();
         installed.spec.default = default;
         std::fs::write(
             &release.paths.version_file,
             serde_yaml::to_string(&installed).unwrap(),
         )
         .unwrap();
-        std::fs::write(self.binary(version), b"binary").unwrap();
+        let binary_path = self.binary_for(version, binary);
+        std::fs::create_dir_all(binary_path.parent().unwrap()).unwrap();
+        std::fs::write(binary_path, b"binary").unwrap();
         if default {
             std::fs::write(&release.paths.default_file, version).unwrap();
-            let link = self.link();
+            let link = self.link_for(binary, link_name);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
             if std::fs::symlink_metadata(&link).is_ok() {
                 std::fs::remove_file(&link).unwrap();
             }
-            std::os::unix::fs::symlink(self.binary(version), link).unwrap();
+            std::os::unix::fs::symlink(self.binary_for(version, binary), link).unwrap();
         }
 
         Release::new(&self.config, "hugo", version).unwrap()
@@ -88,28 +101,37 @@ impl Fixture {
         std::fs::write(path, serde_yaml::to_string(&reference).unwrap()).unwrap();
     }
 
+    fn install_dir(&self) -> PathBuf {
+        self.config.releases.dir.join("hugo")
+    }
+
     fn binary(&self, version: &str) -> PathBuf {
-        self.config
-            .releases
-            .dir
-            .join("hugo")
-            .join(format!("hugo_{version}"))
+        self.binary_for(version, "hugo")
+    }
+
+    fn binary_for(&self, version: &str, binary: &str) -> PathBuf {
+        self.install_dir().join(format!("{binary}_{version}"))
     }
 
     fn manifest(&self, version: &str) -> PathBuf {
-        self.config
-            .releases
-            .dir
-            .join("hugo")
-            .join(format!("{version}.yaml"))
+        self.install_dir().join(format!("{version}.yaml"))
     }
 
     fn default_file(&self) -> PathBuf {
-        self.config.releases.dir.join("hugo/default")
+        self.install_dir().join("default")
     }
 
     fn link(&self) -> PathBuf {
-        self.home.join("bin/hugo")
+        self.link_for("hugo", "")
+    }
+
+    fn link_for(&self, binary: &str, link_name: &str) -> PathBuf {
+        let relative = if link_name.is_empty() {
+            binary
+        } else {
+            link_name
+        };
+        self.home.join("bin").join(relative)
     }
 }
 
@@ -238,6 +260,78 @@ fn unsafe_reference_binary_is_rejected_before_any_removal() {
 
     assert!(fixture.binary(VERSION).is_file());
     assert!(fixture.manifest(VERSION).is_file());
+}
+
+#[test]
+fn remove_rejects_a_symlinked_binary_parent_outside_the_install_dir() {
+    let fixture = Fixture::new();
+    fixture.update_reference(|reference| reference.spec.file.binary = "nested/hugo".to_owned());
+    let release = fixture.write_version_with_fields(VERSION, false, "nested/hugo", "");
+    let nested = fixture.install_dir().join("nested");
+    let outside = fixture.home.join("outside-binary");
+    std::fs::remove_dir_all(&nested).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let outside_binary = outside.join(format!("hugo_{VERSION}"));
+    std::fs::write(&outside_binary, b"outside-binary").unwrap();
+    std::os::unix::fs::symlink(&outside, &nested).unwrap();
+
+    let error = ri::remove::remove(&release, false).unwrap_err();
+
+    assert!(error.to_string().contains("escapes"), "{error}");
+    assert_eq!(std::fs::read(outside_binary).unwrap(), b"outside-binary");
+    assert!(fixture.manifest(VERSION).is_file());
+}
+
+#[test]
+fn purge_rejects_a_symlinked_link_parent_outside_the_link_base() {
+    let fixture = Fixture::new();
+    fixture.update_reference(|reference| reference.spec.file.link = "nested/hugo".to_owned());
+    let release = fixture.write_version_with_fields(VERSION, true, "hugo", "nested/hugo");
+    let nested = fixture.home.join("bin/nested");
+    let outside = fixture.home.join("outside-link");
+    std::fs::remove_dir_all(&nested).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let outside_link = outside.join("hugo");
+    std::os::unix::fs::symlink(fixture.binary(VERSION), &outside_link).unwrap();
+    std::os::unix::fs::symlink(&outside, &nested).unwrap();
+
+    let error = ri::remove::remove(&release, true).unwrap_err();
+
+    assert!(error.to_string().contains("escapes"), "{error}");
+    assert_eq!(
+        std::fs::read_link(outside_link).unwrap(),
+        fixture.binary(VERSION)
+    );
+    assert!(fixture.binary(VERSION).is_file());
+    assert!(fixture.manifest(VERSION).is_file());
+    assert!(fixture.default_file().is_file());
+}
+
+#[test]
+fn clean_preflights_default_refusal_before_deleting_any_version() {
+    let fixture = Fixture::new();
+    fixture.write_version("v1.0.0", false);
+    fixture.write_version(VERSION, true);
+
+    fixture
+        .command()
+        .args(["clean", "hugo"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("release is default"));
+
+    assert!(fixture.binary("v1.0.0").is_file());
+    assert!(fixture.manifest("v1.0.0").is_file());
+    assert!(fixture.binary(VERSION).is_file());
+    assert!(fixture.manifest(VERSION).is_file());
+    assert_eq!(
+        std::fs::read_to_string(fixture.default_file()).unwrap(),
+        VERSION
+    );
+    assert_eq!(
+        std::fs::read_link(fixture.link()).unwrap(),
+        fixture.binary(VERSION)
+    );
 }
 
 #[test]
