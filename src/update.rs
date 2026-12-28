@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -89,8 +89,31 @@ where
 
 pub fn reexec_args(args: &[OsString]) -> Vec<OsString> {
     args.iter()
-        .filter(|arg| arg.as_os_str() != "--force" && arg.as_os_str() != "-f")
-        .cloned()
+        .filter_map(|arg| {
+            let bytes = arg.as_os_str().as_bytes();
+            if bytes == b"--force" {
+                return None;
+            }
+            // Accept the requested clustered spelling while leaving attached
+            // path values such as -p/tmp/foo untouched.
+            if bytes == b"-pf" {
+                return Some(OsString::from("-p"));
+            }
+            if bytes.starts_with(b"-f") && !bytes.starts_with(b"--") {
+                let mut index = 1;
+                while index < bytes.len() && bytes[index] == b'f' {
+                    index += 1;
+                }
+                if index == bytes.len() {
+                    return None;
+                }
+                let mut filtered = Vec::with_capacity(bytes.len() - index + 1);
+                filtered.push(b'-');
+                filtered.extend_from_slice(&bytes[index..]);
+                return Some(OsString::from_vec(filtered));
+            }
+            Some(arg.clone())
+        })
         .collect()
 }
 
@@ -188,7 +211,36 @@ fn validate_installed_binary(
         ));
     }
 
+    validate_executable_version(&binary, version)?;
     Ok(binary)
+}
+
+fn validate_executable_version(binary: &Path, expected: &str) -> Result<()> {
+    let output = Command::new(binary).arg("version").output()?;
+    if !output.status.success() {
+        return Err(Error::InvalidInput(format!(
+            "installed update binary version check exited with {}",
+            output.status
+        )));
+    }
+    let stdout = String::from_utf8(output.stdout).map_err(|error| {
+        Error::InvalidInput(format!(
+            "installed update binary version output is not UTF-8: {error}"
+        ))
+    })?;
+    let reported = stdout
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("Version: "))
+        .ok_or_else(|| {
+            Error::InvalidInput("installed update binary did not report a version".to_owned())
+        })?;
+    if reported != expected {
+        return Err(Error::InvalidInput(format!(
+            "installed update binary version mismatch: expected {expected}, got {reported}"
+        )));
+    }
+    Ok(())
 }
 
 fn expand_home(path: &Path, home: &Path) -> Result<PathBuf> {
@@ -405,6 +457,7 @@ fn archive_error(error: impl std::fmt::Display) -> Error {
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
@@ -413,11 +466,13 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{
-        UpdateOptions, replace_definitions_with_rename, update_with_reexec, validate_update_version,
+        UpdateOptions, replace_definitions_with_rename, update_with_reexec,
+        validate_installed_binary, validate_update_version,
     };
     use crate::build_info::BUILD;
     use crate::config::Config;
     use crate::definitions::{Reference, load_installed, load_reference};
+    use crate::release::Release;
     use crate::{Error, Result};
 
     fn definitions_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -446,6 +501,56 @@ mod tests {
                 .expect("failed to parse reference fixture");
         reference.metadata.name = name.to_owned();
         serde_yaml::to_string(&reference).expect("failed to serialize reference fixture")
+    }
+
+    fn version_script(version: &str) -> Vec<u8> {
+        format!(
+            "#!/bin/sh\nprintf 'Version: %s\\nBuild date: test\\nBuild by: test\\n' '{version}'\n"
+        )
+        .into_bytes()
+    }
+
+    struct InstalledBinaryFixture {
+        _temp: tempfile::TempDir,
+        home: PathBuf,
+        release: Release,
+        bin: PathBuf,
+    }
+
+    impl InstalledBinaryFixture {
+        fn new(version: &str, contents: &[u8], mode: u32) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().join("home");
+            let bin = temp.path().join("bin");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&bin).unwrap();
+            let config = Config::defaults(&home);
+            let mut release = Release::new(&config, "myself", version).unwrap();
+            std::fs::create_dir_all(&release.paths.install_dir).unwrap();
+            let binary = release.paths.install_dir.join(format!("ri_{version}"));
+            std::fs::write(&binary, contents).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(mode)).unwrap();
+            release.installed.spec.os = "linux".to_owned();
+            release.installed.spec.arch = "amd64".to_owned();
+            release.installed.spec.path = bin.to_string_lossy().into_owned();
+            release.installed.spec.default = true;
+            std::fs::write(
+                &release.paths.version_file,
+                serde_yaml::to_string(&release.installed).unwrap(),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&binary, bin.join("ri")).unwrap();
+            Self {
+                _temp: temp,
+                home,
+                release,
+                bin,
+            }
+        }
+
+        fn validate(&self, version: &str) -> Result<PathBuf> {
+            validate_installed_binary(&self.release, version, &self.bin, &self.home)
+        }
     }
 
     fn test_config(home: &Path, artifact_base: &str, definitions_base: &str) -> Config {
@@ -673,15 +778,15 @@ mod tests {
             other => other,
         };
         let asset = format!("ri_{latest}_{os}_{arch}");
-        let binary = b"new ri binary".as_slice();
+        let binary = version_script(latest);
         let artifact = artifact_server
             .mock_async(|when, then| {
                 when.method(httpmock::Method::GET)
                     .path(format!("/releases/download/{latest}/{asset}"));
-                then.status(200).body(binary);
+                then.status(200).body(binary.clone());
             })
             .await;
-        let checksum = format!("{}  {}\n", hex::encode(Sha256::digest(binary)), asset);
+        let checksum = format!("{}  {}\n", hex::encode(Sha256::digest(&binary)), asset);
         let checksum_mock = artifact_server
             .mock_async(|when, then| {
                 when.method(httpmock::Method::GET).path(format!(
@@ -747,6 +852,22 @@ mod tests {
         releases.assert_async().await;
         artifact.assert_async().await;
         checksum_mock.assert_async().await;
+    }
+
+    #[test]
+    fn wrong_executable_version_is_rejected_before_reexec() {
+        let fixture = InstalledBinaryFixture::new("v9.9.9", &version_script("v0.0.1"), 0o755);
+
+        let error = fixture.validate("v9.9.9").unwrap_err();
+
+        assert!(error.to_string().contains("version"), "{error}");
+    }
+
+    #[test]
+    fn non_executable_installed_binary_is_rejected_before_reexec() {
+        let fixture = InstalledBinaryFixture::new("v9.9.9", &version_script("v9.9.9"), 0o644);
+
+        assert!(fixture.validate("v9.9.9").is_err());
     }
 
     #[test]
