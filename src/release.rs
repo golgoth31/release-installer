@@ -4,8 +4,8 @@ use walkdir::WalkDir;
 
 use crate::config::Config;
 use crate::definitions::{
-    InstalledRelease, InstalledReleaseSpec, Metadata, Reference, load_definition, load_installed,
-    myself_reference,
+    InstalledRelease, InstalledReleaseSpec, Metadata, Reference, load_installed, load_reference,
+    myself_reference, validate_safe_definition_name,
 };
 use crate::fsutil::ensure_within;
 use crate::{Error, Result};
@@ -56,7 +56,8 @@ pub struct Release {
 
 impl Release {
     pub fn new(config: &Config, name: &str, version: &str) -> Result<Self> {
-        ensure_within(&config.releases.dir, Path::new(name))?;
+        validate_safe_definition_name(name)?;
+        validate_version(version)?;
         let install_dir = config.releases.dir.join(name);
         ensure_within(&install_dir, Path::new(&format!("{version}.yaml")))?;
         let version_file = install_dir.join(format!("{version}.yaml"));
@@ -67,7 +68,13 @@ impl Release {
         } else {
             ensure_within(&config.references.dir, Path::new(&format!("{name}.yaml")))?;
             let reference_file = config.references.dir.join(format!("{name}.yaml"));
-            load_definition(&reference_file)?
+            if !reference_file.try_exists()? {
+                return Err(Error::InvalidInput(format!(
+                    "unknown release {name:?}: no definition at {}; run `ri init` to download definitions or `ri list` to see them",
+                    reference_file.display()
+                )));
+            }
+            load_reference(&reference_file)?
         };
         let installed = InstalledRelease {
             api_version: "release/v1".to_owned(),
@@ -100,11 +107,21 @@ impl Release {
 
     pub fn load(config: &Config, name: &str, version: &str) -> Result<Self> {
         let release = Self::new(config, name, version)?;
-        let installed = load_installed(&release.paths.version_file)?;
+        let installed = release.load_manifest()?;
         Ok(Self {
             installed,
             ..release
         })
+    }
+
+    pub(crate) fn load_manifest(&self) -> Result<InstalledRelease> {
+        if !self.paths.version_file.try_exists()? {
+            return Err(Error::InvalidInput(format!(
+                "version {:?} of {:?} is not installed",
+                self.installed.spec.version, self.installed.metadata.name
+            )));
+        }
+        load_installed(&self.paths.version_file)
     }
 
     pub fn default_version(&self) -> Result<Option<String>> {
@@ -115,26 +132,47 @@ impl Release {
         }
     }
 
+    /// Versions are manifest paths relative to the release directory, because upstream tags
+    /// such as `kustomize/v5.0.0` contain slashes.
     pub fn list_versions(&self) -> Result<Vec<String>> {
         let mut versions = Vec::new();
         if !self.paths.install_dir.is_dir() {
             return Ok(versions);
         }
-        for entry in WalkDir::new(&self.paths.install_dir) {
+        let entries = WalkDir::new(&self.paths.install_dir)
+            .into_iter()
+            .filter_entry(|entry| !is_transaction_directory(entry));
+        for entry in entries {
             let entry = entry.map_err(|error| Error::InvalidInput(error.to_string()))?;
             if !entry.file_type().is_file() {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy();
-            if name == "default" {
+            let Ok(relative) = entry.path().strip_prefix(&self.paths.install_dir) else {
                 continue;
-            }
+            };
+            let name = relative.to_string_lossy();
             if let Some(version) = name.strip_suffix(".yaml") {
                 versions.push(version.to_owned());
             }
         }
         versions.sort();
-        versions.dedup();
         Ok(versions)
     }
+}
+
+/// Backups survive a failed rollback; their contents are not installed versions.
+fn is_transaction_directory(entry: &walkdir::DirEntry) -> bool {
+    entry.file_type().is_dir() && entry.file_name().to_string_lossy().starts_with(".ri-")
+}
+
+/// Accepts an empty version, which callers use to inspect a release as a whole.
+fn validate_version(version: &str) -> Result<()> {
+    let safe = version.is_empty()
+        || version
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && !part.contains('\0'));
+    if !safe {
+        return Err(Error::InvalidInput(format!("unsafe version: {version:?}")));
+    }
+    Ok(())
 }

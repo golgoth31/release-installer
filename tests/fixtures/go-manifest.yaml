@@ -1,0 +1,10 @@
+apiVersion: install/v1
+kind: Release
+metadata:
+  name: hugo
+spec:
+  arch: amd64
+  binary: hugo
+  os: linux
+  path: /home/user/bin
+  version: v1.0.0

@@ -84,7 +84,7 @@ impl Config {
         document
     }
 
-    fn apply_file(&mut self, file: &ConfigFile, resolve_directories: bool) -> Result<()> {
+    fn apply_file(&mut self, file: &ConfigFile) -> Result<()> {
         if let Some(homedir) = &file.homedir
             && homedir != &self.homedir
         {
@@ -99,12 +99,7 @@ impl Config {
         }
         if let Some(references) = &file.references {
             if let Some(dir) = &references.dir {
-                let resolved = self.resolve_state_directory(dir)?;
-                self.references.dir = if resolve_directories {
-                    resolved
-                } else {
-                    dir.clone()
-                };
+                self.references.dir = self.resolve_state_directory(dir)?;
             }
             if let Some(repo) = &references.repo {
                 self.references.repo = repo.clone();
@@ -113,17 +108,33 @@ impl Config {
         if let Some(releases) = &file.releases
             && let Some(dir) = &releases.dir
         {
-            let resolved = self.resolve_state_directory(dir)?;
-            self.releases.dir = if resolve_directories {
-                resolved
-            } else {
-                dir.clone()
-            };
+            self.releases.dir = self.resolve_state_directory(dir)?;
         }
         if let Some(binary) = &file.binary
             && let Some(dir) = &binary.dir
         {
             self.binary.dir = dir.clone();
+        }
+        self.reject_overlapping_state()
+    }
+
+    /// `init` and `update` replace the references directory as a whole, so it must not contain
+    /// the configuration file or the installed releases.
+    fn reject_overlapping_state(&self) -> Result<()> {
+        let root = comparable(&self.homedir);
+        let references = comparable(&self.references.dir);
+        let releases = comparable(&self.releases.dir);
+        if references == root
+            || releases == root
+            || references.starts_with(&releases)
+            || releases.starts_with(&references)
+        {
+            return Err(Error::InvalidInput(format!(
+                "state directories must be separate subdirectories of {}: references.dir is {}, releases.dir is {}",
+                self.homedir.display(),
+                self.references.dir.display(),
+                self.releases.dir.display()
+            )));
         }
         Ok(())
     }
@@ -162,10 +173,15 @@ impl Config {
         crate::fsutil::atomic_write(destination, yaml.as_bytes(), 0o644)
     }
 
+    pub fn default_file(home: &Path) -> PathBuf {
+        Self::state_dir(home).join("release-installer.yaml")
+    }
+
     pub fn load(path: Option<&Path>, home: &Path) -> Result<Self> {
         let selected = path
             .map(Path::to_path_buf)
-            .unwrap_or_else(|| Self::state_dir(home).join("release-installer.yaml"));
+            .unwrap_or_else(|| Self::default_file(home));
+        log::debug!("configuration file: {}", selected.display());
         let bytes = match std::fs::read(&selected) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound && path.is_some() => {
@@ -177,27 +193,32 @@ impl Config {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Self::defaults(home));
             }
-            Err(error) => return Err(Error::Io(error)),
+            Err(error) => return Err(Error::Io(error).at(&selected)),
         };
-        let file: ConfigFile = serde_yaml::from_slice(&bytes)?;
-        let mut document = Self::document_defaults(home);
-        document.apply_file(&file, false)?;
+        let file: ConfigFile =
+            serde_yaml::from_slice(&bytes).map_err(|error| Error::Yaml(error).at(&selected))?;
         let mut config = Self::defaults(home);
-        config.apply_file(&file, true)?;
-        if path.is_none() {
-            document.write_document(&selected)?;
-        }
+        config.apply_file(&file)?;
 
         Ok(config)
     }
 
     pub fn write_default(path: &Path, home: &Path) -> Result<()> {
-        let parent = path.parent().ok_or_else(|| {
-            Error::InvalidInput("configuration destination has no parent".to_owned())
-        })?;
-        let destination = parent.join("release-installer.yaml");
-        Self::document_defaults(home).write_document(&destination)
+        Self::document_defaults(home).write_document(path)
     }
+}
+
+/// Resolves symlinks and case differences in the part of the path that exists.
+fn comparable(path: &Path) -> PathBuf {
+    let normalized: PathBuf = path.components().collect();
+    for ancestor in normalized.ancestors() {
+        if let Ok(canonical) = ancestor.canonicalize()
+            && let Ok(rest) = normalized.strip_prefix(ancestor)
+        {
+            return canonical.join(rest).components().collect();
+        }
+    }
+    normalized
 }
 
 fn ensure_existing_ancestors_within(base: &Path, candidate: &Path) -> Result<()> {

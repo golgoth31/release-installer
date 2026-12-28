@@ -3,10 +3,10 @@ use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 
 use crate::definitions::InstalledRelease;
-use crate::fsutil::{atomic_write, copy_atomic_within, ensure_within};
+use crate::fsutil::{atomic_write, cleanup_directories, copy_atomic_within, ensure_within};
 use crate::release::{Release, default_link_path, versioned_binary_path};
 use crate::{Error, Result, archive, network, template};
 
@@ -53,7 +53,7 @@ impl InstallReport {
             default_requested: plan.default_requested,
             path: PathBuf::from(&installed.spec.path),
             archive_url: plan.asset_url.clone(),
-            checksum_url: plan.checksum_url.clone(),
+            checksum_url: plan.checksum.as_ref().map(|checksum| checksum.url.clone()),
             binary_destination: plan.binary_destination.clone(),
             link_destination: plan.link_destination.clone(),
             reused,
@@ -67,10 +67,39 @@ pub async fn install(release: &mut Release, options: &InstallOptions, home: &Pat
         .map(|_| ())
 }
 
+/// Installs a release after `check` accepts the binary, which it sees before activation.
+pub(crate) async fn install_checked(
+    release: &mut Release,
+    options: &InstallOptions,
+    home: &Path,
+    check: impl AsyncFnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    install_with(release, options, home, check, DefaultIo::REAL)
+        .await
+        .map(|_| ())
+}
+
 pub(crate) async fn install_with_report(
     release: &mut Release,
     options: &InstallOptions,
     home: &Path,
+) -> Result<InstallReport> {
+    install_with(release, options, home, async |_| Ok(()), DefaultIo::REAL).await
+}
+
+/// Order matters: everything that can fail without touching the installation comes first.
+/// Then the previous files are backed up, the binary, the manifest, the link and the `default`
+/// file are activated, and the backups are deleted. An error in between must go through
+/// `PendingSwap::fail_and_rollback`.
+///
+/// The binary is staged below the install path and the manifest below the state directory,
+/// because these can be different filesystems and activation renames the staged files.
+async fn install_with(
+    release: &mut Release,
+    options: &InstallOptions,
+    home: &Path,
+    check: impl AsyncFnOnce(&Path) -> Result<()>,
+    default_io: DefaultIo,
 ) -> Result<InstallReport> {
     let plan = InstallPlan::new(release, options, home)?;
     let existing = preflight_existing(&plan, options.force)?;
@@ -84,7 +113,8 @@ pub(crate) async fn install_with_report(
     }
 
     if let Some(installed) = existing {
-        release.installed = reuse_existing(&plan, installed, default_activated, home)?;
+        check(&plan.binary_destination).await?;
+        release.installed = reuse_existing(&plan, installed, default_activated, home, default_io)?;
         return Ok(InstallReport::new(
             &plan,
             &release.installed,
@@ -93,8 +123,7 @@ pub(crate) async fn install_with_report(
         ));
     }
 
-    std::fs::create_dir_all(&plan.link_base)?;
-    ensure_directory(&plan.link_base)?;
+    create_link_base(&plan)?;
     create_relative_parent(&plan.link_base, &plan.binary_destination)?;
     if default_activated {
         create_link_parent(&plan)?;
@@ -110,15 +139,10 @@ pub(crate) async fn install_with_report(
 
     let asset = staging.path().join("asset").join(&plan.asset_relative);
     network::download(&client, &plan.asset_url, &asset).await?;
-    if let (Some(url), Some(relative)) = (&plan.checksum_url, &plan.checksum_relative) {
-        let checksum = staging.path().join("checksum").join(relative);
-        network::download(&client, url, &checksum).await?;
-        verify_checksum(
-            &asset,
-            &checksum,
-            &plan.asset_relative,
-            &plan.checksum_format,
-        )?;
+    if let Some(checksum) = &plan.checksum {
+        let file = staging.path().join("checksum").join(&checksum.relative);
+        network::download(&client, &checksum.url, &file).await?;
+        verify_checksum(&asset, &file, &plan.asset_relative, checksum.format)?;
     }
 
     let extracted = stage_binary(&plan, staging.path(), &asset)?;
@@ -132,14 +156,19 @@ pub(crate) async fn install_with_report(
         .map_err(|_| Error::InvalidInput("staged binary escapes destination".to_owned()))?;
     copy_atomic_within(&plan.link_base, &extracted, staged_candidate, BINARY_MODE)?;
 
-    let staged_manifest = staging.path().join("swap").join(&plan.manifest_relative);
-    create_relative_parent(&plan.link_base, &staged_manifest)?;
-    atomic_write(&staged_manifest, &plan.manifest_bytes, MANIFEST_MODE)?;
+    check(&staged_binary).await?;
 
     create_install_dir(&plan.install_dir)?;
     create_relative_parent(&plan.install_dir, &plan.manifest_destination)?;
+    let (_manifest_staging, staged_manifest) =
+        stage_manifest(&plan.install_dir, &plan.manifest_bytes)?;
     ensure_rename_destination(&plan.link_base, &plan.binary_destination)?;
     ensure_rename_destination(&plan.install_dir, &plan.manifest_destination)?;
+    log::debug!(
+        "activating {} and {}",
+        plan.binary_destination.display(),
+        plan.manifest_destination.display()
+    );
     let pending = PendingSwap::activate(
         &plan.link_base,
         &staged_binary,
@@ -150,7 +179,7 @@ pub(crate) async fn install_with_report(
     )?;
 
     let link_backup = if default_activated {
-        match activate_default(&plan, home) {
+        match activate_default(&plan, home, default_io) {
             Ok(backup) => Some(backup),
             Err(error) => return Err(pending.fail_and_rollback(error)),
         }
@@ -221,6 +250,7 @@ fn reuse_existing(
     mut installed: InstalledRelease,
     default_requested: bool,
     home: &Path,
+    default_io: DefaultIo,
 ) -> Result<InstalledRelease> {
     if !default_requested {
         return Ok(installed);
@@ -228,8 +258,8 @@ fn reuse_existing(
 
     if installed.spec.default {
         create_link_parent(plan)?;
-        let backup = activate_default(plan, home)?;
-        backup.cleanup()?;
+        let backup = activate_default(plan, home, default_io)?;
+        backup.cleanup().map_err(committed)?;
         return Ok(installed);
     }
 
@@ -238,23 +268,33 @@ fn reuse_existing(
     let manifest_bytes =
         crate::go_yaml::to_string(&installed, crate::go_yaml::Style::V2)?.into_bytes();
     create_link_parent(plan)?;
-    let staging = tempfile::Builder::new()
-        .prefix(".ri-install-")
-        .tempdir_in(&plan.install_dir)?;
-    let staged_manifest = staging.path().join("manifest.yaml");
-    atomic_write(&staged_manifest, &manifest_bytes, MANIFEST_MODE)?;
+    let (_staging, staged_manifest) = stage_manifest(&plan.install_dir, &manifest_bytes)?;
     ensure_rename_destination(&plan.install_dir, &plan.manifest_destination)?;
     let pending = PendingSwap::activate_manifest(
         &plan.install_dir,
         &staged_manifest,
         &plan.manifest_destination,
     )?;
-    let backup = match activate_default(plan, home) {
+    let backup = match activate_default(plan, home, default_io) {
         Ok(backup) => backup,
         Err(error) => return Err(pending.fail_and_rollback(error)),
     };
     commit_install(pending, Some(backup))?;
     Ok(installed)
+}
+
+/// The staged file only exists while the returned directory guard is alive.
+fn stage_manifest(install_dir: &Path, bytes: &[u8]) -> Result<(tempfile::TempDir, PathBuf)> {
+    let staging = tempfile::Builder::new()
+        .prefix(".ri-install-")
+        .tempdir_in(install_dir)?;
+    let staged = staging.path().join("manifest.yaml");
+    atomic_write(&staged, bytes, MANIFEST_MODE)?;
+    Ok((staging, staged))
+}
+
+fn committed(error: Error) -> Error {
+    Error::Committed(Box::new(error))
 }
 
 fn commit_install(pending: PendingSwap, link_backup: Option<LinkBackup>) -> Result<()> {
@@ -263,17 +303,75 @@ fn commit_install(pending: PendingSwap, link_backup: Option<LinkBackup>) -> Resu
         Some(backup) => backup.cleanup(),
         None => Ok(()),
     };
-    combine_cleanup_results(pending_result, link_result)
+    let mut failures = Vec::new();
+    for result in [pending_result, link_result] {
+        match result {
+            Ok(()) => {}
+            Err(Error::Cleanup { failures: more }) => failures.extend(more),
+            Err(error) => return Err(committed(error)),
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(committed(Error::Cleanup { failures }))
+    }
 }
 
-fn combine_cleanup_results(first: Result<()>, second: Result<()>) -> Result<()> {
-    match (first, second) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
-        (Err(first), Err(second)) => Err(Error::InvalidInput(format!(
-            "multiple backup cleanup failures after commit: {first}; {second}"
-        ))),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InstallMode {
+    File,
+    Archive,
+    Pkg,
+}
+
+impl InstallMode {
+    fn parse(mode: &str) -> Result<Self> {
+        match mode {
+            "file" => Ok(Self::File),
+            "archive" => Ok(Self::Archive),
+            "pkg" => Ok(Self::Pkg),
+            _ => Err(Error::InvalidInput(format!("unknown release mode: {mode}"))),
+        }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChecksumFormat {
+    Sha256,
+    Sha512,
+}
+
+impl ChecksumFormat {
+    fn parse(format: &str) -> Result<Self> {
+        match format.to_ascii_lowercase().as_str() {
+            "sha256" => Ok(Self::Sha256),
+            "sha512" => Ok(Self::Sha512),
+            _ => Err(Error::InvalidInput(format!(
+                "unsupported checksum format: {format}"
+            ))),
+        }
+    }
+
+    fn hex_length(self) -> usize {
+        match self {
+            Self::Sha256 => 64,
+            Self::Sha512 => 128,
+        }
+    }
+
+    fn digest(self, path: &Path) -> Result<String> {
+        match self {
+            Self::Sha256 => digest_file::<Sha256>(path),
+            Self::Sha512 => digest_file::<Sha512>(path),
+        }
+    }
+}
+
+struct ChecksumPlan {
+    url: String,
+    relative: PathBuf,
+    format: ChecksumFormat,
 }
 
 struct InstallPlan {
@@ -284,15 +382,12 @@ struct InstallPlan {
     install_dir: PathBuf,
     asset_url: String,
     asset_relative: PathBuf,
-    checksum_url: Option<String>,
-    checksum_relative: Option<PathBuf>,
-    checksum_format: String,
-    mode: String,
+    checksum: Option<ChecksumPlan>,
+    mode: InstallMode,
     binary_name: String,
     binary_path: PathBuf,
     binary_relative: PathBuf,
     binary_destination: PathBuf,
-    manifest_relative: PathBuf,
     manifest_destination: PathBuf,
     default_file: PathBuf,
     link_base: PathBuf,
@@ -306,8 +401,10 @@ impl InstallPlan {
         if installed.spec.version.trim().is_empty() {
             return Err(Error::InvalidInput("version must not be empty".to_owned()));
         }
-        installed.spec.os = map_os(&options.os, &release.reference.spec.available.os)?;
-        installed.spec.arch = map_arch(&options.arch, &release.reference.spec.available.arch)?;
+        let available = &release.reference.spec.available;
+        let name = &release.installed.metadata.name;
+        installed.spec.os = map_os(name, &options.os, &available.os)?;
+        installed.spec.arch = map_arch(name, &options.arch, &available.arch)?;
         let link_base = expand_home(&options.path, home)?;
         validate_absolute(&link_base)?;
         installed.spec.path = link_base.to_string_lossy().into_owned();
@@ -331,19 +428,19 @@ impl InstallPlan {
             template::render(&release.reference.spec.checksum.file, &installed.spec)?;
         let checksum_format =
             template::render(&release.reference.spec.checksum.format, &installed.spec)?;
-        let (checksum_url, checksum_relative) = if release.reference.spec.checksum.check {
-            if !checksum_format.eq_ignore_ascii_case("sha256") {
-                return Err(Error::InvalidInput(format!(
-                    "unsupported checksum format: {checksum_format}"
-                )));
-            }
+        let checksum = if release.reference.spec.checksum.check {
+            let format = ChecksumFormat::parse(&checksum_format)?;
             let relative = required_relative(&checksum_file, "checksum file")?;
-            (Some(join_url(&checksum_base, &relative)), Some(relative))
+            Some(ChecksumPlan {
+                url: join_url(&checksum_base, &relative),
+                relative,
+                format,
+            })
         } else {
             if !checksum_file.is_empty() {
                 ensure_relative(Path::new(&checksum_file))?;
             }
-            (None, None)
+            None
         };
         let binary_path = relative_path(
             &template::render(&release.reference.spec.file.binary_path, &installed.spec)?,
@@ -355,10 +452,10 @@ impl InstallPlan {
         )?
         .to_string_lossy()
         .into_owned();
-        let mode = template::render(&release.reference.spec.file.mode, &installed.spec)?;
-        if !matches!(mode.as_str(), "file" | "archive" | "pkg") {
-            return Err(Error::InvalidInput(format!("unknown release mode: {mode}")));
-        }
+        let mode = InstallMode::parse(&template::render(
+            &release.reference.spec.file.mode,
+            &installed.spec,
+        )?)?;
         let link = template::render(&release.reference.spec.file.link, &installed.spec)?;
         installed.spec.binary = binary_name.clone();
         installed.validate()?;
@@ -397,15 +494,12 @@ impl InstallPlan {
             install_dir: release.paths.install_dir.clone(),
             asset_url,
             asset_relative,
-            checksum_url,
-            checksum_relative,
-            checksum_format,
+            checksum,
             mode,
             binary_name,
             binary_path,
             binary_relative,
             binary_destination,
-            manifest_relative,
             manifest_destination: release.paths.version_file.clone(),
             default_file: release.paths.default_file.clone(),
             link_base,
@@ -415,23 +509,43 @@ impl InstallPlan {
     }
 }
 
-fn map_os(requested: &str, available: &crate::definitions::OsMapping) -> Result<String> {
-    match requested.to_ascii_lowercase().as_str() {
-        "linux" => Ok(available.linux.clone()),
-        "darwin" => Ok(available.darwin.clone()),
-        "windows" => Ok(available.windows.clone()),
-        _ => Err(Error::InvalidInput(format!("unknown os: {requested}"))),
-    }
+fn map_os(
+    release: &str,
+    requested: &str,
+    available: &crate::definitions::OsMapping,
+) -> Result<String> {
+    let mapped = match requested.to_ascii_lowercase().as_str() {
+        "linux" => &available.linux,
+        "darwin" => &available.darwin,
+        "windows" => &available.windows,
+        _ => return Err(Error::InvalidInput(format!("unknown os: {requested}"))),
+    };
+    require_available(release, "os", requested, mapped)
 }
 
-fn map_arch(requested: &str, available: &crate::definitions::ArchMapping) -> Result<String> {
-    match requested.to_ascii_lowercase().as_str() {
-        "amd64" => Ok(available.amd64.clone()),
-        "arm64" => Ok(available.arm64.clone()),
-        "arm" => Ok(available.arm.clone()),
-        "386" => Ok(available.i386.clone()),
-        _ => Err(Error::InvalidInput(format!("unknown arch: {requested}"))),
+fn map_arch(
+    release: &str,
+    requested: &str,
+    available: &crate::definitions::ArchMapping,
+) -> Result<String> {
+    let mapped = match requested.to_ascii_lowercase().as_str() {
+        "amd64" => &available.amd64,
+        "arm64" => &available.arm64,
+        "arm" => &available.arm,
+        "386" => &available.i386,
+        _ => return Err(Error::InvalidInput(format!("unknown arch: {requested}"))),
+    };
+    require_available(release, "arch", requested, mapped)
+}
+
+/// Definitions leave out the platforms that upstream does not publish.
+fn require_available(release: &str, kind: &str, requested: &str, mapped: &str) -> Result<String> {
+    if mapped.is_empty() {
+        return Err(Error::InvalidInput(format!(
+            "{release} is not available for {kind} {requested}"
+        )));
     }
+    Ok(mapped.to_owned())
 }
 
 fn expand_home(path: &Path, home: &Path) -> Result<PathBuf> {
@@ -487,26 +601,26 @@ fn join_url(base: &str, relative: &Path) -> String {
 }
 
 fn stage_binary(plan: &InstallPlan, staging: &Path, asset: &Path) -> Result<PathBuf> {
-    if plan.mode == "file" {
+    if plan.mode == InstallMode::File {
         return Ok(asset.to_path_buf());
     }
 
     let extraction_root = staging.join("extracted");
     let relative = plan.binary_path.join(&plan.binary_name);
     ensure_within(&extraction_root, &relative)?;
-    let destination = extraction_root.join(relative);
+    let destination = extraction_root.join(&relative);
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent)?;
+    }
+    if plan.mode == InstallMode::Archive {
+        archive::extract_archive(asset, &relative, &destination)?;
+        return Ok(destination);
     }
     let basename = Path::new(&plan.binary_name)
         .file_name()
         .and_then(OsStr::to_str)
         .ok_or_else(|| Error::InvalidInput("binary name is not UTF-8".to_owned()))?;
-    match plan.mode.as_str() {
-        "archive" => archive::extract_archive(asset, basename, &destination)?,
-        "pkg" => archive::extract_pkg_file(asset, basename, &destination)?,
-        _ => return Err(Error::InvalidInput("unknown release mode".to_owned())),
-    }
+    archive::extract_pkg_file(asset, basename, &destination)?;
     Ok(destination)
 }
 
@@ -514,26 +628,21 @@ fn verify_checksum(
     asset: &Path,
     checksum_file: &Path,
     asset_relative: &Path,
-    format: &str,
+    format: ChecksumFormat,
 ) -> Result<()> {
-    if !format.eq_ignore_ascii_case("sha256") {
-        return Err(Error::InvalidInput(format!(
-            "unsupported checksum format: {format}"
-        )));
-    }
     let contents = std::fs::read_to_string(checksum_file)?;
-    let expected = checksum_entry(&contents, asset_relative)?;
-    let actual = sha256_file(asset)?;
+    let expected = checksum_entry(&contents, asset_relative, format)?;
+    let actual = format.digest(asset)?;
     if !actual.eq_ignore_ascii_case(&expected) {
-        return Err(Error::InvalidInput(format!(
+        return Err(Error::Checksum(format!(
             "checksum mismatch for {}: expected {expected}, got {actual}",
-            asset.display()
+            asset_relative.display()
         )));
     }
     Ok(())
 }
 
-fn checksum_entry(contents: &str, asset_relative: &Path) -> Result<String> {
+fn checksum_entry(contents: &str, asset_relative: &Path, format: ChecksumFormat) -> Result<String> {
     let asset_name = asset_relative
         .file_name()
         .unwrap_or(asset_relative.as_os_str());
@@ -547,7 +656,7 @@ fn checksum_entry(contents: &str, asset_relative: &Path) -> Result<String> {
         let Some(hash) = fields.next() else {
             continue;
         };
-        if hash.len() != 64 || hex::decode(hash).is_err() {
+        if hash.len() != format.hex_length() || hex::decode(hash).is_err() {
             continue;
         }
         let Some(name) = fields.next() else {
@@ -564,15 +673,15 @@ fn checksum_entry(contents: &str, asset_relative: &Path) -> Result<String> {
     if hash_only.len() == 1 {
         return Ok(hash_only.remove(0));
     }
-    Err(Error::InvalidInput(format!(
+    Err(Error::Checksum(format!(
         "checksum entry not found for {}",
         asset_relative.display()
     )))
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+fn digest_file<D: Digest>(path: &Path) -> Result<String> {
     let mut file = std::fs::File::open(path)?;
-    let mut hasher = Sha256::new();
+    let mut hasher = D::new();
     let mut buffer = [0_u8; 16 * 1024];
     loop {
         let read = file.read(&mut buffer)?;
@@ -594,12 +703,16 @@ fn create_install_dir(path: &Path) -> Result<()> {
 fn ensure_directory(path: &Path) -> Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.file_type().is_dir() {
-        return Err(Error::InvalidInput(format!(
-            "installation destination is not a directory: {}",
-            path.display()
-        )));
+        return Err(not_a_directory(path));
     }
     Ok(())
+}
+
+fn not_a_directory(path: &Path) -> Error {
+    Error::InvalidInput(format!(
+        "installation destination is not a directory: {}",
+        path.display()
+    ))
 }
 
 fn create_relative_parent(base: &Path, destination: &Path) -> Result<()> {
@@ -644,9 +757,18 @@ fn create_relative_dirs(base: &Path, relative: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The user chooses this directory, so it may be a symlink. Components below it may not.
+fn create_link_base(plan: &InstallPlan) -> Result<()> {
+    std::fs::create_dir_all(&plan.link_base)
+        .map_err(|error| Error::Io(error).at(&plan.link_base))?;
+    if !std::fs::metadata(&plan.link_base)?.is_dir() {
+        return Err(not_a_directory(&plan.link_base));
+    }
+    Ok(())
+}
+
 fn create_link_parent(plan: &InstallPlan) -> Result<()> {
-    std::fs::create_dir_all(&plan.link_base)?;
-    ensure_directory(&plan.link_base)?;
+    create_link_base(plan)?;
     create_relative_parent(&plan.link_base, &plan.link_destination)
 }
 
@@ -808,111 +930,58 @@ fn canonical_binary_at_versioned_path(plan: &InstallPlan, resolved: &Path) -> Re
     Ok(canonical_target == expected && canonical_target.is_file())
 }
 
-fn activate_default(plan: &InstallPlan, home: &Path) -> Result<LinkBackup> {
-    #[cfg(test)]
-    if let Some(faults) = default_faults() {
-        return activate_default_with_io(
-            plan,
-            home,
-            move |path, bytes, mode| {
-                if faults.fail_default_file_write {
-                    Err(Error::Io(std::io::Error::other(
-                        "injected default-file write failure",
-                    )))
-                } else {
-                    atomic_write(path, bytes, mode)
-                }
-            },
-            move |backup, link| {
-                if faults.fail_link_restore {
-                    Err(Error::Io(std::io::Error::other(
-                        "injected link restoration failure",
-                    )))
-                } else {
-                    backup.restore(link)
-                }
-            },
-        );
-    }
-
-    activate_default_with_io(plan, home, atomic_write, |backup, link| {
-        backup.restore(link)
-    })
-}
-
-#[cfg(test)]
+/// The two fallible steps of default activation, replaceable to test their rollback.
 #[derive(Clone, Copy)]
-struct DefaultFaults {
-    fail_default_file_write: bool,
-    fail_link_restore: bool,
+struct DefaultIo {
+    write_file: fn(&Path, &[u8], u32) -> Result<()>,
+    restore_link: fn(&LinkBackup, &Path) -> Result<()>,
 }
 
-#[cfg(test)]
-static DEFAULT_FAULTS: std::sync::Mutex<Option<DefaultFaults>> = std::sync::Mutex::new(None);
-#[cfg(test)]
-static DEFAULT_FAULT_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-#[cfg(test)]
-fn default_faults() -> Option<DefaultFaults> {
-    *DEFAULT_FAULTS
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+impl DefaultIo {
+    const REAL: Self = Self {
+        write_file: atomic_write,
+        restore_link: LinkBackup::restore,
+    };
 }
 
-fn activate_default_with_io<W, R>(
-    plan: &InstallPlan,
-    home: &Path,
-    mut write_default: W,
-    mut restore_link: R,
-) -> Result<LinkBackup>
-where
-    W: FnMut(&Path, &[u8], u32) -> Result<()>,
-    R: FnMut(&LinkBackup, &Path) -> Result<()>,
-{
+fn activate_default(plan: &InstallPlan, home: &Path, io: DefaultIo) -> Result<LinkBackup> {
     ensure_link_still_managed(plan, home)?;
     let backup = LinkBackup::capture(&plan.link_destination)?;
-    if let Err(error) = replace_link(&plan.link_destination, &plan.binary_destination) {
-        return Err(finish_link_activation(
+    let activated = replace_link(&plan.link_destination, &plan.binary_destination)
+        .and_then(|()| (io.write_file)(&plan.default_file, plan.version.as_bytes(), MANIFEST_MODE));
+    match activated {
+        Ok(()) => Ok(backup),
+        Err(error) => Err(finish_link_activation(
             error,
             &backup,
             &plan.link_destination,
-            &mut restore_link,
-        ));
+            io.restore_link,
+        )),
     }
-    if let Err(error) = write_default(&plan.default_file, plan.version.as_bytes(), MANIFEST_MODE) {
-        return Err(finish_link_activation(
-            error,
-            &backup,
-            &plan.link_destination,
-            &mut restore_link,
-        ));
-    }
-    Ok(backup)
 }
 
-fn finish_link_activation<R>(
+fn finish_link_activation(
     operation: Error,
     backup: &LinkBackup,
     link: &Path,
-    restore_link: &mut R,
-) -> Error
-where
-    R: FnMut(&LinkBackup, &Path) -> Result<()>,
-{
+    restore_link: fn(&LinkBackup, &Path) -> Result<()>,
+) -> Error {
     match restore_link(backup, link) {
         Ok(()) => match backup.cleanup() {
             Ok(()) => operation,
-            Err(cleanup) => Error::InvalidInput(format!(
+            Err(cleanup) => Error::Rollback(format!(
                 "{operation}; backup cleanup after link rollback also failed: {cleanup}"
             )),
         },
-        Err(rollback) => Error::InvalidInput(format!(
+        Err(rollback) => Error::Rollback(format!(
             "default link activation failed: {operation}; link rollback failed: {rollback}; previous link state preserved at {}",
             backup.directory.display()
         )),
     }
 }
 
+/// Must end in `cleanup`, after `restore` if the installation failed.
+#[must_use]
 struct LinkBackup {
     directory: PathBuf,
     previous_link: PathBuf,
@@ -950,9 +1019,11 @@ impl LinkBackup {
                 previous_link,
                 had_previous,
             }),
-            Err(error) => match crate::fsutil::remove_dir_all_checked(&directory) {
+            Err(error) => match cleanup_directories([directory.as_path()], |path| {
+                std::fs::remove_dir_all(path)
+            }) {
                 Ok(()) => Err(error),
-                Err(cleanup) => Err(Error::InvalidInput(format!(
+                Err(cleanup) => Err(Error::Rollback(format!(
                     "{error}; link backup cleanup also failed: {cleanup}"
                 ))),
             },
@@ -976,14 +1047,11 @@ impl LinkBackup {
         self.cleanup_with(|path| std::fs::remove_dir_all(path))
     }
 
-    fn cleanup_with<F>(&self, mut cleanup: F) -> Result<()>
+    fn cleanup_with<F>(&self, cleanup: F) -> Result<()>
     where
         F: FnMut(&Path) -> std::io::Result<()>,
     {
-        cleanup(&self.directory).map_err(|source| Error::Cleanup {
-            path: self.directory.clone(),
-            source,
-        })
+        cleanup_directories([self.directory.as_path()], cleanup)
     }
 }
 
@@ -1022,6 +1090,12 @@ fn replace_link(link: &Path, target: &Path) -> Result<()> {
     Ok(())
 }
 
+/// An activated binary and manifest whose predecessors still exist as backups.
+///
+/// Must end in `commit` or `fail_and_rollback`. There is no `Drop` rollback, so an early
+/// return would leave a half-finished installation. The backup directories are not deleted
+/// automatically, so that they survive a failed rollback.
+#[must_use]
 struct PendingSwap {
     backup_dir: Option<PathBuf>,
     binary_backup_dir: Option<PathBuf>,
@@ -1255,18 +1329,9 @@ impl PendingSwap {
             .collect();
         directories.sort();
         directories.dedup();
-        for directory in directories {
-            cleanup(&directory).map_err(|source| Error::Cleanup {
-                path: directory.clone(),
-                source,
-            })?;
-            if self.backup_dir.as_deref() == Some(directory.as_path()) {
-                self.backup_dir = None;
-            }
-            if self.binary_backup_dir.as_deref() == Some(directory.as_path()) {
-                self.binary_backup_dir = None;
-            }
-        }
+        cleanup_directories(directories.iter().map(PathBuf::as_path), cleanup)?;
+        self.backup_dir = None;
+        self.binary_backup_dir = None;
         Ok(())
     }
 
@@ -1313,7 +1378,7 @@ impl PendingSwap {
             Ok(()) => error,
             Err(rollback) => {
                 let backup = self.backup_locations();
-                Error::InvalidInput(format!(
+                Error::Rollback(format!(
                     "installation failed: {error}; rollback failed: {rollback}; previous files preserved at {backup}"
                 ))
             }
@@ -1401,12 +1466,16 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        DEFAULT_FAULT_TEST_LOCK, DEFAULT_FAULTS, DefaultFaults, InstallOptions, LinkBackup,
-        PendingSwap, install,
+        ChecksumFormat, DefaultIo, InstallOptions, LinkBackup, PendingSwap, checksum_entry,
+        install_with, stage_manifest,
     };
     use crate::config::Config;
     use crate::definitions::Reference;
     use crate::release::Release;
+
+    fn fail_default_file_write(_: &Path, _: &[u8], _: u32) -> crate::Result<()> {
+        Err(std::io::Error::other("injected default-file write failure").into())
+    }
 
     struct SwapFixture {
         _temp: tempfile::TempDir,
@@ -1490,12 +1559,6 @@ mod tests {
 
     #[tokio::test]
     async fn public_install_reports_persistent_link_backup_on_default_double_fault() {
-        let serial = DEFAULT_FAULT_TEST_LOCK.lock().await;
-        *DEFAULT_FAULTS.lock().unwrap() = Some(DefaultFaults {
-            fail_default_file_write: true,
-            fail_link_restore: true,
-        });
-
         let server = httpmock::MockServer::start_async().await;
         server
             .mock_async(|when, then| {
@@ -1550,12 +1613,16 @@ mod tests {
             default: true,
             force: false,
         };
-        let result = install(&mut release, &options, &home).await;
-        *DEFAULT_FAULTS.lock().unwrap() = None;
-        drop(serial);
+        let faults = DefaultIo {
+            write_file: fail_default_file_write,
+            restore_link: |_, _| {
+                Err(std::io::Error::other("injected link restoration failure").into())
+            },
+        };
+        let result = install_with(&mut release, &options, &home, async |_| Ok(()), faults).await;
 
         let error = match result {
-            Ok(()) => panic!("default-link double fault unexpectedly succeeded"),
+            Ok(_) => panic!("default-link double fault unexpectedly succeeded"),
             Err(error) => error,
         };
         let message = error.to_string();
@@ -1857,6 +1924,126 @@ mod tests {
                 backups.is_empty(),
                 "backups remain in {base:?}: {backups:?}"
             );
+        }
+    }
+
+    /// Activation renames this file into the state directory, which can be on another
+    /// filesystem than the install path.
+    #[test]
+    fn manifests_are_staged_in_the_state_directory() {
+        let temp = tempfile::tempdir().unwrap();
+
+        let (_guard, staged) = stage_manifest(temp.path(), b"manifest").unwrap();
+
+        assert!(staged.starts_with(temp.path()));
+        assert_eq!(std::fs::read(staged).unwrap(), b"manifest");
+    }
+
+    #[test]
+    fn checksum_entries_are_selected_by_filename() {
+        let format = ChecksumFormat::Sha256;
+        let (a, b) = ("a".repeat(64), "b".repeat(64));
+        let asset = Path::new("dir/tool.tar.gz");
+        for (contents, expected) in [
+            (format!("{a}  other\n{b}  tool.tar.gz\n"), Some(&b)),
+            (format!("{a}  other\n{b} *tool.tar.gz\n"), Some(&b)),
+            (format!("{a}  other\n{b}  ./dist/tool.tar.gz\n"), Some(&b)),
+            (format!("# comment\n\n{b}\n"), Some(&b)),
+            (format!("{a}  other\n"), None),
+            (format!("{a}\n{b}\n"), None),
+            ("not-a-hash  tool.tar.gz\n".to_owned(), None),
+            (format!("{}  tool.tar.gz\n", "a".repeat(128)), None),
+            (String::new(), None),
+        ] {
+            let selected = checksum_entry(&contents, asset, format).ok();
+            assert_eq!(selected.as_ref(), expected, "for {contents:?}");
+        }
+    }
+
+    #[test]
+    fn checksum_formats_compute_known_digests() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(temp.path(), b"abc").unwrap();
+        for (format, prefix) in [("SHA256", "ba7816bf"), ("sha512", "ddaf35a1")] {
+            let format = ChecksumFormat::parse(format).unwrap();
+            let digest = format.digest(temp.path()).unwrap();
+            assert!(digest.starts_with(prefix), "{digest}");
+            assert_eq!(digest.len(), format.hex_length());
+        }
+        assert!(ChecksumFormat::parse("md5").is_err());
+    }
+
+    /// Installs `v2` over a default `v1`, failing only the write of the `default` file.
+    async fn assert_failed_default_activation_is_undone(reuse: bool, previous_link: bool) {
+        let server = httpmock::MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET);
+                then.status(200).body("binary");
+            })
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let bin = home.join("bin");
+        let config = Config::defaults(&home);
+        std::fs::create_dir_all(&config.references.dir).unwrap();
+        let mut reference: Reference =
+            serde_yaml::from_str(include_str!("../tests/fixtures/reference.yaml")).unwrap();
+        reference.spec.file.url = server.base_url();
+        reference.spec.checksum.check = false;
+        std::fs::write(
+            config.references.dir.join("hugo.yaml"),
+            serde_yaml::to_string(&reference).unwrap(),
+        )
+        .unwrap();
+        let mut options = InstallOptions {
+            os: "linux".to_owned(),
+            arch: "amd64".to_owned(),
+            path: bin.clone(),
+            default: false,
+            force: false,
+        };
+        let mut v1 = Release::new(&config, "hugo", "v1").unwrap();
+        super::install(&mut v1, &options, &home).await.unwrap();
+        let mut v2 = Release::new(&config, "hugo", "v2").unwrap();
+        if reuse {
+            super::install(&mut v2, &options, &home).await.unwrap();
+        }
+        let link = bin.join("hugo");
+        if !previous_link {
+            std::fs::remove_file(&link).unwrap();
+        }
+        let manifest = std::fs::read(&v2.paths.version_file).ok();
+
+        options.default = true;
+        let faults = DefaultIo {
+            write_file: fail_default_file_write,
+            ..DefaultIo::REAL
+        };
+        let result = install_with(&mut v2, &options, &home, async |_| Ok(()), faults).await;
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&v2.paths.version_file).ok(), manifest);
+        assert_eq!(bin.join("hugo_v2").exists(), reuse);
+        assert_eq!(
+            std::fs::read_link(&link).ok(),
+            previous_link.then(|| bin.join("hugo_v1"))
+        );
+        assert_eq!(v1.default_version().unwrap().as_deref(), Some("v1"));
+        for directory in [&bin, &v2.paths.install_dir] {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let name = entry.unwrap().file_name();
+                assert!(!name.to_string_lossy().starts_with(".ri-"), "{name:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_default_activation_restores_the_previous_state() {
+        for reuse in [false, true] {
+            for previous_link in [false, true] {
+                assert_failed_default_activation_is_undone(reuse, previous_link).await;
+            }
         }
     }
 }

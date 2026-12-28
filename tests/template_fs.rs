@@ -213,7 +213,7 @@ fn release_default_version_distinguishes_missing_from_other_io_errors() {
 }
 
 #[test]
-fn release_list_versions_returns_sorted_unique_yaml_versions() {
+fn release_list_versions_returns_sorted_versions_relative_to_the_release() {
     let temp = tempfile::tempdir().unwrap();
     let config = config_with_reference(temp.path(), "hugo", "hugo-binary");
     let release = Release::new(&config, "hugo", "v1.0.0").unwrap();
@@ -222,10 +222,13 @@ fn release_list_versions_returns_sorted_unique_yaml_versions() {
 
     let nested = release.paths.install_dir.join("nested");
     std::fs::create_dir_all(&nested).unwrap();
+    let backup = release.paths.install_dir.join(".ri-backup-test");
+    std::fs::create_dir_all(&backup).unwrap();
     for path in [
         release.paths.install_dir.join("v2.0.0.yaml"),
         release.paths.install_dir.join("v1.0.0.yaml"),
         nested.join("v1.0.0.yaml"),
+        backup.join("v0.9.0.yaml"),
         release.paths.install_dir.join("default"),
         release.paths.install_dir.join("notes.txt"),
         release.paths.install_dir.join("v3.0.0.yaml.bak"),
@@ -235,7 +238,7 @@ fn release_list_versions_returns_sorted_unique_yaml_versions() {
 
     assert_eq!(
         release.list_versions().unwrap(),
-        vec!["v1.0.0".to_owned(), "v2.0.0".to_owned()]
+        ["nested/v1.0.0", "v1.0.0", "v2.0.0"]
     );
 }
 

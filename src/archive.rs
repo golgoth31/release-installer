@@ -16,8 +16,12 @@ const ODC_TRAILER: &[u8] = b"TRAILER!!!";
 const UNIX_FILE_TYPE_MASK: u32 = 0o170000;
 const UNIX_REGULAR_FILE: u32 = 0o100000;
 
-/// Extracts the named regular file from a ZIP or TAR.GZ archive.
-pub fn extract_archive(archive: &Path, binary_name: &str, destination: &Path) -> Result<()> {
+/// Extracts the regular file at the exact path `member` from a ZIP or TAR.GZ archive.
+///
+/// Archives often hold several files with the same name, such as a binary and its shell
+/// completion. If `member` itself occurs twice, the last entry wins, as when unpacking.
+pub fn extract_archive(archive: &Path, member: impl AsRef<Path>, destination: &Path) -> Result<()> {
+    let member = normalized(member.as_ref());
     let mut file = File::open(archive)?;
     let mut magic = [0_u8; 4];
     let mut magic_len = 0;
@@ -37,15 +41,18 @@ pub fn extract_archive(archive: &Path, binary_name: &str, destination: &Path) ->
     let is_gzip = magic_len >= 2 && magic.starts_with(&[0x1f, 0x8b]);
 
     if is_zip {
-        extract_zip(file, binary_name, destination)
+        extract_zip(file, &member, destination)
     } else if is_gzip {
-        extract_tar_gz(file, binary_name, destination)
+        extract_tar_gz(file, &member, destination)
     } else {
         Err(Error::Archive("unsupported archive format".to_owned()))
     }
 }
 
-/// Extracts a named regular file from the ODC CPIO Payload of a macOS package.
+/// Extracts a regular file from the ODC CPIO Payload of a macOS package.
+///
+/// Unlike archives, packages are searched by basename and the first match wins: definitions
+/// do not know the install location inside a package.
 pub fn extract_pkg_file(package: &Path, file_name: &str, destination: &Path) -> Result<()> {
     let file = File::open(package)?;
     let mut xar = xara::XarArchive::open(file).map_err(archive_error)?;
@@ -69,7 +76,7 @@ pub fn extract_pkg_file(package: &Path, file_name: &str, destination: &Path) -> 
     fsutil::atomic_write(destination, &payload[content], BINARY_MODE)
 }
 
-fn extract_zip(file: File, binary_name: &str, destination: &Path) -> Result<()> {
+fn extract_zip(file: File, member: &Path, destination: &Path) -> Result<()> {
     let mut archive = zip::ZipArchive::new(file).map_err(archive_error)?;
     let staging = tempfile::tempdir()?;
     let mut selected = None;
@@ -87,7 +94,7 @@ fn extract_zip(file: File, binary_name: &str, destination: &Path) -> Result<()> 
                 let file_type = mode & UNIX_FILE_TYPE_MASK;
                 file_type == 0 || file_type == UNIX_REGULAR_FILE
             });
-        if !regular || !has_basename(&path, binary_name) {
+        if !regular || normalized(&path) != member {
             continue;
         }
 
@@ -95,10 +102,10 @@ fn extract_zip(file: File, binary_name: &str, destination: &Path) -> Result<()> 
         selected = Some(output);
     }
 
-    write_selected(selected, binary_name, destination)
+    write_selected(selected, member, destination)
 }
 
-fn extract_tar_gz<R: Read>(reader: R, binary_name: &str, destination: &Path) -> Result<()> {
+fn extract_tar_gz<R: Read>(reader: R, member: &Path, destination: &Path) -> Result<()> {
     let decoder = GzDecoder::new(reader);
     let mut archive = tar::Archive::new(decoder);
     let staging = tempfile::tempdir()?;
@@ -113,7 +120,7 @@ fn extract_tar_gz<R: Read>(reader: R, binary_name: &str, destination: &Path) -> 
         if entry_type.is_dir() {
             continue;
         }
-        if !entry_type.is_file() || !has_basename(&path, binary_name) {
+        if !entry_type.is_file() || normalized(&path) != member {
             continue;
         }
 
@@ -121,7 +128,7 @@ fn extract_tar_gz<R: Read>(reader: R, binary_name: &str, destination: &Path) -> 
         selected = Some(output);
     }
 
-    write_selected(selected, binary_name, destination)
+    write_selected(selected, member, destination)
 }
 
 fn validate_archive_path(path: &Path) -> Result<()> {
@@ -153,14 +160,17 @@ fn copy_to_staging<R: Read>(reader: &mut R, staging: &Path, path: &Path) -> Resu
     Ok(output)
 }
 
-fn has_basename(path: &Path, binary_name: &str) -> bool {
-    path.file_name()
-        .is_some_and(|name| name == OsStr::new(binary_name))
+/// Drops `.` components, so that `./bin/tool` and `bin/tool` name the same entry.
+fn normalized(path: &Path) -> PathBuf {
+    path.components()
+        .filter(|component| !matches!(component, Component::CurDir))
+        .collect()
 }
 
-fn write_selected(selected: Option<PathBuf>, binary_name: &str, destination: &Path) -> Result<()> {
-    let selected = selected
-        .ok_or_else(|| Error::Archive(format!("file not found in archive: {binary_name}")))?;
+fn write_selected(selected: Option<PathBuf>, member: &Path, destination: &Path) -> Result<()> {
+    let selected = selected.ok_or_else(|| {
+        Error::Archive(format!("file not found in archive: {}", member.display()))
+    })?;
     let parent = destination.parent().ok_or_else(|| {
         Error::Archive(format!(
             "extraction destination has no parent: {}",

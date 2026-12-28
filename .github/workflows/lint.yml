@@ -26,3 +26,21 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Run tests
         run: cargo test --all-targets
+
+  test-macos:
+    name: test (macOS)
+    runs-on: macos-latest
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Run tests
+        run: cargo test --all-targets
+
+  build:
+    name: build
+    if: ${{ github.event_name == 'pull_request' }}
+    uses: ./.github/workflows/build.yml
+    with:
+      version: v0.0.0-pr.${{ github.event.number }}

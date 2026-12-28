@@ -5,9 +5,9 @@ RI_BUILD_DATE ?= $(shell date -u +'%Y-%m-%dT%H:%M:%SZ')
 RI_BUILT_BY ?= make
 export RI_VERSION RI_BUILD_DATE RI_BUILT_BY
 
-LINUX_AMD64_TARGET := x86_64-unknown-linux-gnu
-LINUX_ARM64_TARGET := aarch64-unknown-linux-gnu
-LINUX_ARMV7_TARGET := armv7-unknown-linux-gnueabihf
+LINUX_AMD64_TARGET := x86_64-unknown-linux-musl
+LINUX_ARM64_TARGET := aarch64-unknown-linux-musl
+LINUX_ARMV7_TARGET := armv7-unknown-linux-musleabihf
 DARWIN_AMD64_TARGET := x86_64-apple-darwin
 DARWIN_ARM64_TARGET := aarch64-apple-darwin
 
@@ -27,10 +27,10 @@ build:
 	cargo build
 
 test:
-	cargo test
+	cargo test --all-targets
 
 lint:
-	cargo clippy -- -D warnings
+	cargo clippy --all-targets -- -D warnings
 
 fmt:
 	cargo fmt --check
@@ -40,7 +40,7 @@ artifacts: artifact-linux-amd64 artifact-linux-arm64 artifact-linux-armv7 artifa
 	cd $(DIST_DIR) && $(SHA256) -c ri_$(VERSION)_SHA256SUMS.txt
 
 artifact-linux-amd64:
-	cargo build --release --target $(LINUX_AMD64_TARGET)
+	cross build --release --target $(LINUX_AMD64_TARGET)
 	mkdir -p $(DIST_DIR)
 	cp target/$(LINUX_AMD64_TARGET)/release/ri $(DIST_DIR)/ri_$(VERSION)_linux_amd64
 

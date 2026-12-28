@@ -1,0 +1,29 @@
+apiVersion: release/v1
+kind: Release
+metadata:
+  name: hugo
+  web: https://gohugo.io
+spec:
+  repo:
+    type: github
+    name: hugo
+    owner: gohugoio
+  file:
+    url: https://github.com/gohugoio/hugo/releases/download/{{ .Version }}
+    src: '{{ if eq .Os "windows" }}hugo_{{ trimPrefix "v" .Version }}_windows-{{ .Arch }}.zip{{ else if eq .Os "darwin" }}hugo_{{ trimPrefix "v" .Version }}_darwin-universal.pkg{{ else }}hugo_{{ trimPrefix "v" .Version }}_{{ .Os }}-{{ .Arch }}.tar.gz{{ end }}'
+    binaryPath: "."
+    binary: hugo
+    mode: '{{ if eq .Os "darwin" }}pkg{{ else }}archive{{ end }}'
+  checksum:
+    check: true
+    url: https://github.com/gohugoio/hugo/releases/download/{{ .Version }}
+    file: hugo_{{ trimPrefix "v" .Version }}_checksums.txt
+    format: sha256
+  available:
+    os:
+      linux: linux
+      darwin: darwin
+      windows: windows
+    arch:
+      amd64: amd64
+      arm64: arm64

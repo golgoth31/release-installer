@@ -7,7 +7,7 @@ From repo root:
 - Run: `cargo run -- --help` or `cargo run -- <command>`
 - Format: `cargo fmt --all`
 - Lint: `cargo clippy --all-targets -- -D warnings`
-- Artifacts: `make artifacts` (requires the relevant target toolchains; Linux cross-builds may need Zig or `cross`).
+- Artifacts: `make artifacts` (requires the relevant target toolchains; Linux builds need `cross`).
 - Releases: pushing to `master` runs release-please; merging the release PR creates a tag and the Rust workflow builds and publishes artifacts. Config: `release-please-config.json`, `.release-please-manifest.json`.
 - Serena: launch through `uvx --from git+https://github.com/oraios/serena serena ...`; OpenCode uses local stdio with `codemode: false`.
 

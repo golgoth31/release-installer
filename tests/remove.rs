@@ -308,33 +308,6 @@ fn purge_rejects_a_symlinked_link_parent_outside_the_link_base() {
 }
 
 #[test]
-fn clean_preflights_default_refusal_before_deleting_any_version() {
-    let fixture = Fixture::new();
-    fixture.write_version("v1.0.0", false);
-    fixture.write_version(VERSION, true);
-
-    fixture
-        .command()
-        .args(["clean", "hugo"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("release is default"));
-
-    assert!(fixture.binary("v1.0.0").is_file());
-    assert!(fixture.manifest("v1.0.0").is_file());
-    assert!(fixture.binary(VERSION).is_file());
-    assert!(fixture.manifest(VERSION).is_file());
-    assert_eq!(
-        std::fs::read_to_string(fixture.default_file()).unwrap(),
-        VERSION
-    );
-    assert_eq!(
-        std::fs::read_link(fixture.link()).unwrap(),
-        fixture.binary(VERSION)
-    );
-}
-
-#[test]
 fn clean_with_a_version_and_remove_alias_remove_only_that_version() {
     let fixture = Fixture::new();
     fixture.write_version("v1.0.0", false);

@@ -168,31 +168,37 @@ fn write_fixture(directory: &Path, name: &str, contents: &[u8]) -> std::path::Pa
 }
 
 #[test]
-fn zip_extracts_the_requested_regular_file_by_basename() {
+fn zip_extracts_the_file_at_the_exact_path() {
     let dir = tempfile::tempdir().unwrap();
     let archive = write_fixture(
         dir.path(),
         "hugo.zip",
-        &zip_archive(&[("nested/hugo", b"zip-binary")]),
+        &zip_archive(&[
+            ("nested/hugo", b"zip-binary"),
+            ("completions/hugo", b"completion"),
+        ]),
     );
     let destination = dir.path().join("output/hugo");
 
-    extract_archive(&archive, "hugo", &destination).unwrap();
+    extract_archive(&archive, "nested/hugo", &destination).unwrap();
 
     assert_eq!(std::fs::read(destination).unwrap(), b"zip-binary");
 }
 
 #[test]
-fn tar_gz_extracts_the_requested_regular_file_by_basename() {
+fn tar_gz_extracts_the_file_at_the_exact_path() {
     let dir = tempfile::tempdir().unwrap();
     let archive = write_fixture(
         dir.path(),
         "hugo.tar.gz",
-        &tar_gz_archive(&[("nested/hugo", b"tar-binary", tar::EntryType::Regular)]),
+        &tar_gz_archive(&[
+            ("nested/hugo", b"tar-binary", tar::EntryType::Regular),
+            ("completions/hugo", b"completion", tar::EntryType::Regular),
+        ]),
     );
     let destination = dir.path().join("output/hugo");
 
-    extract_archive(&archive, "hugo", &destination).unwrap();
+    extract_archive(&archive, "nested/hugo", &destination).unwrap();
 
     assert_eq!(std::fs::read(destination).unwrap(), b"tar-binary");
 }
@@ -218,7 +224,7 @@ fn zip_and_tar_stream_large_selected_files_to_nested_executable_destinations() {
         let archive = write_fixture(dir.path(), name, &bytes);
         let destination = dir.path().join("missing/parents/hugo");
 
-        extract_archive(&archive, "hugo", &destination).unwrap();
+        extract_archive(&archive, "nested/hugo", &destination).unwrap();
 
         assert_eq!(std::fs::read(&destination).unwrap(), contents);
         assert_eq!(
@@ -263,7 +269,7 @@ fn unrelated_entries_are_not_staged() {
         let archive = write_fixture(dir.path(), name, &bytes);
         let destination = dir.path().join("hugo");
 
-        extract_archive(&archive, "hugo", &destination)
+        extract_archive(&archive, "nested/hugo", &destination)
             .unwrap_or_else(|error| panic!("unrelated entry was staged from {name}: {error}"));
 
         assert_eq!(std::fs::read(destination).unwrap(), expected);

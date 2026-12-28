@@ -30,7 +30,6 @@ pub fn copy_atomic(source: &Path, destination: &Path, mode: u32) -> crate::Resul
 }
 
 /// Base-aware copy for crate callers that can identify the containment root.
-#[allow(dead_code)]
 pub(crate) fn copy_atomic_within(
     base: &Path,
     source: &Path,
@@ -67,11 +66,20 @@ fn copy_atomic_file(source: &Path, destination: &Path, mode: u32) -> crate::Resu
     Ok(())
 }
 
-pub fn remove_dir_all_checked(path: &Path) -> crate::Result<()> {
-    std::fs::remove_dir_all(path).map_err(|source| crate::Error::Cleanup {
-        path: path.to_path_buf(),
-        source,
-    })
+/// Tries to remove every directory and reports all of those that remain.
+pub(crate) fn cleanup_directories<'a>(
+    directories: impl IntoIterator<Item = &'a Path>,
+    mut cleanup: impl FnMut(&Path) -> std::io::Result<()>,
+) -> crate::Result<()> {
+    let failures: Vec<_> = directories
+        .into_iter()
+        .filter_map(|path| Some((path.to_path_buf(), cleanup(path).err()?)))
+        .collect();
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(crate::Error::Cleanup { failures })
+    }
 }
 
 pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> crate::Result<()> {

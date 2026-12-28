@@ -1,0 +1,28 @@
+apiVersion: release/v1
+kind: Release
+metadata:
+  name: helm
+  web: https://helm.sh/
+spec:
+  repo:
+    type: github
+    name: helm
+    owner: helm
+  file:
+    url: https://get.helm.sh
+    src: helm-{{ .Version }}-{{ .Os }}-{{ .Arch }}.tar.gz
+    binaryPath: "{{ .Os }}-{{ .Arch }}"
+    binary: helm
+    mode: archive
+  checksum:
+    check: true
+    url: https://get.helm.sh
+    file: helm-{{ .Version }}-{{ .Os }}-{{ .Arch }}.tar.gz.sha256sum
+    format: sha256
+  available:
+    os:
+      linux: linux
+      darwin: darwin
+    arch:
+      amd64: amd64
+      arm64: arm64

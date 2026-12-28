@@ -5,10 +5,10 @@
   ],
   "packageRules": [
     {
-      "description": "Group non-major Go module updates",
-      "matchManagers": ["gomod"],
+      "description": "Group non-major Cargo updates",
+      "matchManagers": ["cargo"],
       "matchUpdateTypes": ["minor", "patch", "digest"],
-      "groupName": "Go modules"
+      "groupName": "Cargo dependencies"
     },
     {
       "description": "Group GitHub Actions updates",

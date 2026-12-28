@@ -1,5 +1,4 @@
-[target.aarch64-unknown-linux-gnu]
-image = "ghcr.io/cross-rs/aarch64-unknown-linux-gnu"
-
-[target.armv7-unknown-linux-gnueabihf]
-image = "ghcr.io/cross-rs/armv7-unknown-linux-gnueabihf"
+# cross does not forward host variables on its own. Without these, build.rs embeds the version
+# `dev`, and self-update rejects the binary.
+[build.env]
+passthrough = ["RI_VERSION", "RI_BUILD_DATE", "RI_BUILT_BY"]

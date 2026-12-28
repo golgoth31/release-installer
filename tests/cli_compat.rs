@@ -236,6 +236,29 @@ async fn github_versions_at_reads_tags_and_honors_the_limit() {
 }
 
 #[tokio::test]
+async fn github_api_errors_keep_the_http_status() {
+    let server = httpmock::MockServer::start_async().await;
+    server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::GET);
+            then.status(403).body("rate limited");
+        })
+        .await;
+
+    let error = ri::network::github_versions_at(
+        &ri::network::client().unwrap(),
+        &server.base_url(),
+        "owner",
+        "repo",
+        1,
+    )
+    .await
+    .unwrap_err();
+
+    assert!(error.to_string().contains("403"), "{error}");
+}
+
+#[tokio::test]
 async fn empty_github_release_list_is_not_a_panic() {
     let server = httpmock::MockServer::start_async().await;
     server
@@ -455,41 +478,13 @@ async fn init_validation_failure_preserves_previous_definitions() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn init_rejects_filename_metadata_mismatch_and_preserves_previous_definitions() {
-    let server = httpmock::MockServer::start_async().await;
-    let mismatched = reference_yaml("bar", "owner", "bar", "https://example.test/bar");
-    let archive = definitions_archive(&[("foo.yaml", mismatched.as_bytes())]);
-    server
-        .mock_async(|when, then| {
-            when.method(httpmock::Method::GET)
-                .path("/releases/download/latest/ri-releases-definitions.tar.gz");
-            then.status(200).body(archive);
-        })
-        .await;
-    let fixture = CliFixture::new(&server.base_url());
-    fixture.write_reference("hugo", "gohugoio", "hugo", "https://example.test/old");
-    let previous_path = fixture.references_dir.join("hugo.yaml");
-    let previous = std::fs::read(&previous_path).unwrap();
-
-    fixture
-        .command()
-        .arg("init")
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("foo.yaml"));
-
-    assert_eq!(std::fs::read(previous_path).unwrap(), previous);
-    assert!(!fixture.references_dir.join("foo.yaml").exists());
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn init_rejects_duplicate_logical_definition_names() {
+async fn init_rejects_duplicate_definition_filenames() {
     let server = httpmock::MockServer::start_async().await;
     let first = reference_yaml("bar", "owner", "bar", "https://example.test/first");
     let second = reference_yaml("bar", "owner", "bar", "https://example.test/second");
     let archive = definitions_archive(&[
-        ("foo.yaml", first.as_bytes()),
-        ("bar.yaml", second.as_bytes()),
+        ("one/bar.yaml", first.as_bytes()),
+        ("two/bar.yaml", second.as_bytes()),
     ]);
     server
         .mock_async(|when, then| {
@@ -506,7 +501,6 @@ async fn init_rejects_duplicate_logical_definition_names() {
     fixture.command().arg("init").assert().failure();
 
     assert_eq!(std::fs::read(previous_path).unwrap(), previous);
-    assert!(!fixture.references_dir.join("foo.yaml").exists());
     assert!(!fixture.references_dir.join("bar.yaml").exists());
 }
 

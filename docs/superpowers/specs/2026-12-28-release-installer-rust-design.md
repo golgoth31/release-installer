@@ -146,3 +146,15 @@ Les tests couvrent notamment les chemins de traversée, les entrées malformées
 6. **Migration finale** : valider la parité, puis supprimer le Go et mettre à jour la documentation.
 
 Chaque phase sera suivie d’un point de validation avant la phase suivante.
+
+## 10. Écarts de l’implémentation
+
+Le texte ci-dessus est le design d’origine. L’implémentation s’en écarte sur ces points :
+
+- Le module `build` s’appelle `build_info` ; `platform` ne contient que la détection de l’hôte.
+- Le manifest est activé avant le lien par défaut. Seul le fichier `default` est écrit après le lien.
+- Une sauvegarde est conservée volontairement, et son chemin affiché, lorsqu’un rollback ou son nettoyage échoue.
+- La taille décompressée est bornée pour les packages macOS. Les archives ZIP et TAR.GZ sont streamées vers le disque sans limite.
+- `ri clean <release>` ignore la version par défaut et supprime les autres, comme en Go. Avec `--version`, viser la version par défaut sans `--purge` est une erreur.
+- Les artifacts Linux utilisent musl, pour rester statiques comme ceux de GoReleaser.
+- La migration de l’état des versions 1.x n’est pas reprise.

@@ -22,6 +22,7 @@ pub async fn download(client: &reqwest::Client, url: &str, destination: &Path) -
     let parent = destination
         .parent()
         .ok_or_else(|| Error::InvalidInput("download destination has no parent".to_owned()))?;
+    log::debug!("GET {url}");
     let mut response = client
         .get(url)
         .header(reqwest::header::USER_AGENT, "ri")
@@ -31,7 +32,11 @@ pub async fn download(client: &reqwest::Client, url: &str, destination: &Path) -
 
     tokio::fs::create_dir_all(parent).await?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| with_url(error, url))?
+    {
         temporary.write_all(&chunk)?;
     }
     temporary.as_file().sync_all()?;
@@ -54,15 +59,27 @@ pub async fn github_versions_at(
     }
 
     let url = format!("{api_base}/repos/{owner}/{repo}/releases?page=1&per_page={limit}");
+    log::debug!("GET {url}");
     let response = client
-        .get(url)
+        .get(&url)
         .header(reqwest::header::USER_AGENT, "ri")
         .send()
         .await?
         .error_for_status()?;
-    let releases: Vec<GitHubRelease> = response.json().await?;
+    let releases: Vec<GitHubRelease> = response
+        .json()
+        .await
+        .map_err(|error| with_url(error, &url))?;
     Ok(releases
         .into_iter()
         .map(|release| release.tag_name)
         .collect())
+}
+
+/// Body errors do not carry the URL on their own.
+fn with_url(error: reqwest::Error, url: &str) -> reqwest::Error {
+    match url.parse() {
+        Ok(url) => error.with_url(url),
+        Err(_) => error,
+    }
 }

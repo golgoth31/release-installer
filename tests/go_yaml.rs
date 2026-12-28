@@ -31,23 +31,6 @@ fn default_configuration_matches_viper_bytes_and_mode() {
 }
 
 #[test]
-fn existing_default_configuration_is_rewritten_with_go_bytes() {
-    let home = tempfile::tempdir().unwrap();
-    let state = home.path().join(".release-installer");
-    std::fs::create_dir_all(&state).unwrap();
-    let selected = state.join("release-installer.yaml");
-    std::fs::write(&selected, "repo: https://example.test/custom\n").unwrap();
-
-    Config::load(None, home.path()).unwrap();
-
-    let expected = format!(
-        "binary:\n    dir: ~/bin\nhomedir: {0}/.release-installer\nreferences:\n    dir: references\n    repo: https://github.com/golgoth31/release-installer-definitions\nreleases:\n    dir: releases\nrepo: https://example.test/custom\n",
-        home.path().display()
-    );
-    assert_eq!(std::fs::read_to_string(&selected).unwrap(), expected);
-}
-
-#[test]
 fn installed_manifest_matches_go_bytes() {
     let home = tempfile::tempdir().unwrap();
     let config = Config::defaults(home.path());

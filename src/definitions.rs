@@ -1,10 +1,12 @@
-use std::collections::HashSet;
 use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::{Error, Result};
+
+// Go wrote these documents without zero values, so absent spec fields mean empty or false.
+// `validate` decides which fields are required.
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,8 +34,8 @@ pub struct Metadata {
     pub web: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Repo {
     #[serde(rename = "type")]
     pub kind: String,
@@ -41,8 +43,8 @@ pub struct Repo {
     pub owner: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct FileSpec {
     pub url: String,
     pub src: String,
@@ -52,8 +54,8 @@ pub struct FileSpec {
     pub link: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Checksum {
     pub check: bool,
     pub url: String,
@@ -61,23 +63,23 @@ pub struct Checksum {
     pub format: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct Available {
     pub os: OsMapping,
     pub arch: ArchMapping,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct OsMapping {
     pub linux: String,
     pub windows: String,
     pub darwin: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ArchMapping {
     pub i386: String,
     pub amd64: String,
@@ -85,8 +87,8 @@ pub struct ArchMapping {
     pub arm: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ReferenceSpec {
     pub repo: Repo,
     pub file: FileSpec,
@@ -94,14 +96,16 @@ pub struct ReferenceSpec {
     pub available: Available,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct InstalledReleaseSpec {
     pub version: String,
     pub os: String,
     pub arch: String,
     pub path: String,
     pub binary: String,
+    /// Set when this version was installed as the default. The `default` file next to the
+    /// manifests is the source of truth for the version that is active now.
     pub default: bool,
 }
 
@@ -135,39 +139,29 @@ impl InstalledRelease {
             )));
         }
         require_nonempty(&self.metadata.name, "metadata.name")?;
+        require_nonempty(&self.spec.version, "spec.version")?;
+        require_nonempty(&self.spec.path, "spec.path")?;
         require_nonempty(&self.spec.binary, "spec.binary")
     }
 }
 
-pub fn load_reference(path: &Path) -> Result<Reference> {
-    let bytes = std::fs::read(path)?;
-    let reference: Reference = serde_yaml::from_slice(&bytes)?;
+pub fn parse_reference(bytes: &[u8]) -> Result<Reference> {
+    let reference: Reference = serde_yaml::from_slice(bytes)?;
     reference.validate()?;
     Ok(reference)
 }
 
-pub fn load_definition(path: &Path) -> Result<Reference> {
-    let reference = load_reference(path)?;
-    validate_definition_filename(path, &reference)?;
-    Ok(reference)
+pub fn load_reference(path: &Path) -> Result<Reference> {
+    std::fs::read(path)
+        .map_err(Error::Io)
+        .and_then(|bytes| parse_reference(&bytes))
+        .map_err(|error| error.at(path))
 }
 
-pub fn validate_definition_activation(
-    path: &Path,
-    reference: &Reference,
-    logical_names: &mut HashSet<String>,
-) -> Result<()> {
-    validate_definition_filename(path, reference)?;
-    if !logical_names.insert(reference.metadata.name.clone()) {
-        return Err(Error::InvalidInput(format!(
-            "duplicate logical definition name: {}",
-            reference.metadata.name
-        )));
-    }
-    Ok(())
-}
-
-fn validate_definition_filename(path: &Path, reference: &Reference) -> Result<()> {
+/// Returns the release name of a definition file.
+///
+/// The filename is the identity: several published definitions share a `metadata.name`.
+pub fn definition_name(path: &Path) -> Result<&str> {
     if path.extension().and_then(|extension| extension.to_str()) != Some("yaml") {
         return Err(Error::InvalidInput(format!(
             "definition filename must have a .yaml extension: {}",
@@ -179,18 +173,10 @@ fn validate_definition_filename(path: &Path, reference: &Reference) -> Result<()
         .and_then(|stem| stem.to_str())
         .ok_or_else(|| Error::InvalidInput("definition filename stem is not UTF-8".to_owned()))?;
     validate_safe_definition_name(stem)?;
-    validate_safe_definition_name(&reference.metadata.name)?;
-    if stem != reference.metadata.name {
-        return Err(Error::InvalidInput(format!(
-            "definition filename/metadata mismatch for {}: filename stem {stem:?} does not match metadata.name {:?}",
-            path.display(),
-            reference.metadata.name
-        )));
-    }
-    Ok(())
+    Ok(stem)
 }
 
-fn validate_safe_definition_name(name: &str) -> Result<()> {
+pub(crate) fn validate_safe_definition_name(name: &str) -> Result<()> {
     let mut components = Path::new(name).components();
     let safe = !name.is_empty()
         && name != "."
@@ -209,10 +195,14 @@ fn validate_safe_definition_name(name: &str) -> Result<()> {
 }
 
 pub fn load_installed(path: &Path) -> Result<InstalledRelease> {
-    let bytes = std::fs::read(path)?;
-    let installed: InstalledRelease = serde_yaml::from_slice(&bytes)?;
-    installed.validate()?;
-    Ok(installed)
+    std::fs::read(path)
+        .map_err(Error::Io)
+        .and_then(|bytes| {
+            let installed: InstalledRelease = serde_yaml::from_slice(&bytes)?;
+            installed.validate()?;
+            Ok(installed)
+        })
+        .map_err(|error| error.at(path))
 }
 
 pub fn myself_reference(config: &Config) -> Reference {
@@ -262,6 +252,8 @@ pub fn myself_reference(config: &Config) -> Reference {
 
 pub fn migrate_json_to_yaml(input: &Path, output: &Path) -> Result<()> {
     let value: serde_json::Value = serde_json::from_slice(&std::fs::read(input)?)?;
+    let reference: Reference = serde_json::from_value(value.clone())?;
+    reference.validate()?;
     let yaml = crate::go_yaml::to_string(&value, crate::go_yaml::Style::V2)?;
     crate::fsutil::atomic_write(output, yaml.as_bytes(), 0o644)
 }

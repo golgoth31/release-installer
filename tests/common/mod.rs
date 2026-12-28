@@ -1,3 +1,6 @@
+// Each test binary uses a different part of this module.
+#![allow(dead_code)]
+
 use std::path::PathBuf;
 
 use assert_cmd::Command;

@@ -681,7 +681,7 @@ async fn install_cli_dispatches_and_prints_success_only_after_installation() {
 }
 
 #[tokio::test]
-async fn install_cli_uses_documented_linux_amd64_and_api_version_defaults() {
+async fn install_cli_uses_documented_path_and_api_version_defaults() {
     let server = httpmock::MockServer::start_async().await;
     let mock = server
         .mock_async(|when, then| {
@@ -697,8 +697,7 @@ async fn install_cli_uses_documented_linux_amd64_and_api_version_defaults() {
     fixture
         .command()
         .args(["install", "hugo", "--version", VERSION])
-        .arg("--path")
-        .arg(fixture.home.join("bin"))
+        .args(["--os", "linux", "--arch", "amd64"])
         .assert()
         .success()
         .stdout(predicate::str::contains("»   Default: false\n"))
@@ -743,7 +742,7 @@ fn install_cli_preserves_short_flags_and_defaults() {
             assert_eq!(args.version, VERSION);
             assert_eq!(args.os, "windows");
             assert_eq!(args.arch, "386");
-            assert_eq!(args.path, PathBuf::from("~/custom"));
+            assert_eq!(args.path, Some(PathBuf::from("~/custom")));
             assert_eq!(args.api_version, "release/v1");
             assert!(args.default);
             assert!(args.force);
@@ -754,10 +753,10 @@ fn install_cli_preserves_short_flags_and_defaults() {
     let cli = ri::cli::Cli::try_parse_from(["ri", "install", "hugo", "-v", VERSION]).unwrap();
     match cli.command {
         ri::cli::Commands::Install(args) => {
-            assert_eq!(args.os, "linux");
-            assert_eq!(args.arch, "amd64");
+            assert_eq!(args.os, ri::platform::host_os());
+            assert_eq!(args.arch, ri::platform::host_arch());
             assert_eq!(args.api_version, "install/v1");
-            assert_eq!(args.path, PathBuf::from("~/bin"));
+            assert_eq!(args.path, None, "the configuration provides the default");
             assert!(!args.default);
             assert!(!args.force);
         }
@@ -1055,7 +1054,7 @@ fn tar_gz_with_binary(contents: &[u8]) -> Vec<u8> {
     header.set_size(contents.len() as u64);
     header.set_cksum();
     builder
-        .append_data(&mut header, "nested/hugo", contents)
+        .append_data(&mut header, "./hugo", contents)
         .unwrap();
     builder.into_inner().unwrap().finish().unwrap()
 }

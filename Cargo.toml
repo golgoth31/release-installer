@@ -10,8 +10,8 @@ dirs = "7.0.0"
 flate2 = "1.2.0"
 gtmpl-ng = { version = "1.0.0", features = ["helm-functions"] }
 hex = "0.4.3"
+log = "0.4.35"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream"] }
-semver = "1.0.28"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 serde_yaml = "0.9.34"
@@ -19,7 +19,7 @@ sha2 = "0.11.3"
 tar = "0.4.47"
 tempfile = "3.27.0"
 thiserror = "2.0.27"
-tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "process"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "process", "signal"] }
 walkdir = "3.1.1"
 xara = "0.5.0"
 zip = "9.10.1"

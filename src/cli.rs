@@ -1,25 +1,26 @@
-use std::collections::HashSet;
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use walkdir::WalkDir;
 
 use crate::config::Config;
-use crate::definitions::{Reference, load_definition, load_reference};
+use crate::definitions::definition_name;
+use crate::platform::{host_arch, host_os};
 use crate::release::Release;
+use crate::update::LocalDefinitions;
 use crate::{Error, Result};
 
-const DEFINITIONS_ARCHIVE: &str = "ri-releases-definitions.tar.gz";
 const GITHUB_API_BASE: &str = "https://api.github.com";
+const DEFINITIONS_UPDATED: &str = "Updating reference definitions\n✓ Done\n";
 
 #[derive(Debug, Parser)]
 #[command(name = "ri", about = "A tool to download and install binaries")]
 pub struct Cli {
+    /// Configuration file [default: ~/.release-installer/release-installer.yaml]
     #[arg(long, global = true, value_name = "FILE")]
     pub config: Option<PathBuf>,
+    /// Print diagnostics to stderr
     #[arg(long, global = true)]
     pub debug: bool,
     #[command(subcommand)]
@@ -28,62 +29,86 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Download the published release definitions
     Init,
+    /// Install a release version
     Install(InstallArgs),
+    /// Update ri itself and refresh the release definitions
     Update(UpdateArgs),
+    // An older ri runs this command in the version it has just installed. Do not rename it.
     #[command(hide = true)]
     UpdateDefinitions,
-    #[command(alias = "remove")]
+    /// Remove installed versions of a release
+    #[command(visible_alias = "remove")]
     Clean(CleanArgs),
+    /// List releases, or the versions of one release
     List(ListArgs),
+    /// Print version and build information
     Version,
 }
 
 #[derive(Debug, Args)]
 pub struct InstallArgs {
+    /// Release to install, as shown by `ri list`
     #[arg(value_name = "RELEASE")]
     pub release: String,
+    /// Upstream version to install
     #[arg(short = 'v', long)]
     pub version: String,
+    /// API version written to the installed manifest
     #[arg(long = "apiVersion", default_value = "install/v1")]
     pub api_version: String,
-    #[arg(short = 'o', long, default_value = "linux")]
+    /// Target operating system: linux, darwin or windows [default: this host]
+    #[arg(short = 'o', long, default_value_t = host_os(), hide_default_value = true)]
     pub os: String,
-    #[arg(short = 'a', long, default_value = "amd64")]
+    /// Target architecture: amd64, arm64, arm or 386 [default: this host]
+    #[arg(short = 'a', long, default_value_t = host_arch(), hide_default_value = true)]
     pub arch: String,
-    #[arg(short = 'p', long, default_value = "~/bin")]
-    pub path: PathBuf,
+    /// Install directory [default: binary.dir from the configuration, or ~/bin]
+    #[arg(short = 'p', long)]
+    pub path: Option<PathBuf>,
+    /// Make this the default version; the first installed version always is
     #[arg(short = 'd', long)]
     pub default: bool,
+    /// Reinstall even if this version is already installed
     #[arg(short = 'f', long)]
     pub force: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct UpdateArgs {
-    #[arg(short = 'p', long, default_value = "~/bin")]
-    pub path: PathBuf,
+    /// Directory of the ri binary [default: binary.dir from the configuration, or ~/bin]
+    #[arg(short = 'p', long)]
+    pub path: Option<PathBuf>,
+    /// Reinstall ri even if it is up to date
     #[arg(short = 'f', long)]
     pub force: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct ListArgs {
+    /// List the versions of this release instead of all releases
     #[arg(value_name = "RELEASE")]
     pub release: Option<String>,
+    /// Show only what is installed
     #[arg(short = 'i', long)]
     pub installed: bool,
+    /// Number of upstream versions to show
     #[arg(short = 'n', long, default_value_t = 5)]
     pub number: usize,
+    /// Plain output without headings or symbols
     #[arg(long)]
     pub noformat: bool,
 }
 
 #[derive(Debug, clap::Args)]
 pub struct CleanArgs {
+    /// Release to clean
     pub release: String,
+    /// Remove only this version
     #[arg(short, long)]
     pub version: Option<String>,
+    /// Also remove the default version, its link and its marker
     #[arg(short, long)]
     pub purge: bool,
 }
@@ -118,14 +143,20 @@ async fn run_with_api_base_inner(
     let config = Config::load(cli.config.as_deref(), &home)?;
 
     match cli.command {
-        Commands::Init => init(&config).await,
+        Commands::Init => {
+            let default_file = cli.config.is_none().then(|| Config::default_file(&home));
+            init(&config, &home, default_file.as_deref()).await
+        }
         Commands::Install(args) => {
+            if args.version.trim().is_empty() {
+                return Err(Error::InvalidInput("version must not be empty".to_owned()));
+            }
             let mut release = Release::new(&config, &args.release, &args.version)?;
             release.installed.api_version = args.api_version;
             let options = crate::install::InstallOptions {
                 os: args.os,
                 arch: args.arch,
-                path: args.path,
+                path: args.path.unwrap_or_else(|| config.binary.dir.clone()),
                 default: args.default,
                 force: args.force,
             };
@@ -134,17 +165,20 @@ async fn run_with_api_base_inner(
         }
         Commands::Update(args) => {
             let options = crate::update::UpdateOptions {
-                path: args.path,
+                path: args.path.unwrap_or_else(|| config.binary.dir.clone()),
                 force: args.force,
             };
             let client = crate::network::client()?;
             crate::update::update(&client, &config, &options, &home).await?;
-            Ok(update_output())
+            Ok(format!(
+                "\n» Current ri version: {}\nNo need to update ri binary\n{DEFINITIONS_UPDATED}",
+                crate::build_info::BUILD.version
+            ))
         }
         Commands::UpdateDefinitions => {
             let client = crate::network::client()?;
-            crate::update::update_definitions(&client, &config).await?;
-            Ok(update_output())
+            crate::update::update_definitions(&client, &config, LocalDefinitions::Discard).await?;
+            Ok(DEFINITIONS_UPDATED.to_owned())
         }
         Commands::Clean(args) => clean(&config, &args),
         Commands::List(args) => list(&config, &args, api_base).await,
@@ -168,6 +202,8 @@ fn install_output(report: &crate::install::InstallReport) -> String {
         output.push_str("  Release files\n");
         if let Some(url) = &report.checksum_url {
             output.push_str(&format!("» Checksum file: {url}\n"));
+        } else {
+            output.push_str("⚠ Checksum verification disabled by the definition\n");
         }
         output.push_str(&format!(
             "» Archive file:  {}\n  Downloading files\n",
@@ -189,42 +225,48 @@ fn install_output(report: &crate::install::InstallReport) -> String {
 }
 
 fn clean(config: &Config, args: &CleanArgs) -> Result<String> {
-    let versions = match &args.version {
-        Some(version) => vec![version.clone()],
-        None => Release::new(config, &args.release, "")?.list_versions()?,
-    };
-    let output_versions = versions.clone();
-    let releases = versions
-        .into_iter()
-        .map(|version| Release::new(config, &args.release, &version))
-        .collect::<Result<Vec<_>>>()?;
-    crate::remove::remove_all(&releases, args.purge)?;
     if let Some(version) = &args.version {
+        let release = Release::new(config, &args.release, version)?;
+        crate::remove::remove(&release, args.purge)?;
         return Ok(format!(
             "Cleaning version {version:?} from release {:?}\n✓ Done\n",
             args.release
         ));
     }
 
+    let release = Release::new(config, &args.release, "")?;
+    let default = release.default_version()?;
+    let versions = release.list_versions()?;
+    let kept = |version: &String| !args.purge && default.as_ref() == Some(version);
+    let removed = versions
+        .iter()
+        .filter(|version| !kept(version))
+        .map(|version| Release::new(config, &args.release, version))
+        .collect::<Result<Vec<_>>>()?;
+    crate::remove::remove_all(&removed, args.purge)?;
+
     let mut output = format!("Cleaning {:?}\n", args.release);
-    for version in output_versions {
-        output.push_str(&format!("» Remove files for version {version}\n✓ Done\n"));
+    if versions.is_empty() {
+        output.push_str("» No installed versions\n");
+    }
+    for version in &versions {
+        output.push_str(&format!("» Remove files for version {version}\n"));
+        output.push_str(if kept(version) {
+            "⚠ Not deleted as default version\n"
+        } else {
+            "✓ Done\n"
+        });
     }
     Ok(output)
 }
 
+/// `update` reads the first line of this output from a newly downloaded ri, including from
+/// older versions. Keep `Version: <tag>` first.
 fn version() -> String {
     let build = crate::build_info::BUILD;
     format!(
         "Version: {}\nBuild date: {}\nBuild by: {}\n",
         build.version, build.date, build.built_by
-    )
-}
-
-fn update_output() -> String {
-    format!(
-        "\n» Current ri version: {}\nNo need to update ri binary\nUpdating reference definitions\n✓ Done\n",
-        crate::build_info::BUILD.version
     )
 }
 
@@ -247,8 +289,11 @@ fn list_references(config: &Config, args: &ListArgs) -> Result<String> {
         output.push('\n');
     }
 
-    for reference in local_references(config)? {
-        let name = reference.metadata.name;
+    let names = local_definition_names(config)?;
+    if names.is_empty() && !args.noformat {
+        output.push_str("No definitions found; run `ri init` to download them\n");
+    }
+    for name in names {
         let release = Release::new(config, &name, "")?;
         let default = release.default_version()?;
         if args.installed && default.is_none() {
@@ -274,13 +319,13 @@ fn list_references(config: &Config, args: &ListArgs) -> Result<String> {
     Ok(output)
 }
 
-fn local_references(config: &Config) -> Result<Vec<Reference>> {
+fn local_definition_names(config: &Config) -> Result<Vec<String>> {
     if !config.references.dir.is_dir() {
         return Ok(Vec::new());
     }
 
-    let mut paths = Vec::new();
-    for entry in WalkDir::new(&config.references.dir) {
+    let mut names = Vec::new();
+    for entry in WalkDir::new(&config.references.dir).max_depth(1) {
         let entry = entry.map_err(|error| Error::InvalidInput(error.to_string()))?;
         if entry.file_type().is_file()
             && entry
@@ -288,11 +333,11 @@ fn local_references(config: &Config) -> Result<Vec<Reference>> {
                 .extension()
                 .is_some_and(|extension| extension == "yaml")
         {
-            paths.push(entry.into_path());
+            names.push(definition_name(entry.path())?.to_owned());
         }
     }
-    paths.sort();
-    paths.iter().map(|path| load_definition(path)).collect()
+    names.sort();
+    Ok(names)
 }
 
 fn list_installed_versions(config: &Config, name: &str, noformat: bool) -> Result<String> {
@@ -358,215 +403,27 @@ fn format_version(version: &str, default: Option<&str>, noformat: bool) -> Strin
     }
 }
 
-async fn init(config: &Config) -> Result<String> {
-    let mut output = String::from("Initializing release-installer\n  Create Directory\n");
-    tokio::fs::create_dir_all(&config.releases.dir).await?;
-    let references_parent = config
-        .references
-        .dir
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .ok_or_else(|| Error::InvalidInput("references destination has no parent".to_owned()))?;
-    tokio::fs::create_dir_all(references_parent).await?;
-    existing_references_dir(&config.references.dir)?;
-    output.push_str("✓ Done\n  Downloading references\n");
-
-    let transaction = tempfile::Builder::new()
-        .prefix(".ri-init-")
-        .tempdir_in(references_parent)?;
-    let archive = transaction.path().join(DEFINITIONS_ARCHIVE);
-    let url = format!(
-        "{}/releases/download/latest/{DEFINITIONS_ARCHIVE}",
-        config.references.repo.trim_end_matches('/')
-    );
+async fn init(config: &Config, home: &Path, default_file: Option<&Path>) -> Result<String> {
+    if let Some(path) = default_file
+        && !path.try_exists()?
+    {
+        Config::write_default(path, home)?;
+    }
+    std::fs::create_dir_all(&config.releases.dir)
+        .map_err(|error| Error::Io(error).at(&config.releases.dir))?;
     let client = crate::network::client()?;
-    crate::network::download(&client, &url, &archive).await?;
-
-    let staged = transaction.path().join("references");
-    tokio::fs::create_dir_all(&staged).await?;
-    extract_definition_archive(&archive, &staged)?;
-    replace_references(&staged, &config.references.dir, transaction.path())?;
-    Ok(output)
-}
-
-fn existing_references_dir(destination: &Path) -> Result<bool> {
-    match std::fs::symlink_metadata(destination) {
-        Ok(metadata) if metadata.file_type().is_dir() => Ok(true),
-        Ok(_) => Err(Error::InvalidInput(
-            "references destination is not a regular directory".to_owned(),
-        )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(Error::Io(error)),
-    }
-}
-
-fn extract_definition_archive(archive_path: &Path, destination: &Path) -> Result<()> {
-    let file = std::fs::File::open(archive_path)?;
-    let decoder = flate2::read::GzDecoder::new(file);
-    let mut archive = tar::Archive::new(decoder);
-    let mut names = Vec::new();
-    let mut seen = HashSet::new();
-
-    for entry in archive.entries().map_err(archive_error)? {
-        let entry = entry.map_err(archive_error)?;
-        let path = entry.path().map_err(archive_error)?.into_owned();
-        validate_definition_path(&path)?;
-        if !entry.header().entry_type().is_file()
-            || !path
-                .extension()
-                .is_some_and(|extension| extension == "yaml")
-        {
-            continue;
-        }
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| Error::Archive("definition name is not UTF-8".to_owned()))?
-            .to_owned();
-        if !seen.insert(name.clone()) {
-            return Err(Error::Archive(format!(
-                "duplicate definition basename: {name}"
-            )));
-        }
-        names.push(name);
-    }
-
-    if names.is_empty() {
-        return Err(Error::Archive(
-            "definitions archive contains no YAML definitions".to_owned(),
-        ));
-    }
-
-    let mut logical_names = HashSet::new();
-    for name in names {
-        let output = destination.join(&name);
-        crate::archive::extract_archive(archive_path, &name, &output)?;
-        let mut permissions = std::fs::metadata(&output)?.permissions();
-        permissions.set_mode(0o644);
-        std::fs::set_permissions(&output, permissions)?;
-        let reference = load_reference(&output)
-            .map_err(|error| Error::InvalidInput(format!("invalid definition {name}: {error}")))?;
-        crate::definitions::validate_definition_activation(
-            Path::new(&name),
-            &reference,
-            &mut logical_names,
-        )
-        .map_err(|error| Error::InvalidInput(format!("invalid definition {name}: {error}")))?;
-    }
-    Ok(())
-}
-
-fn validate_definition_path(path: &Path) -> Result<()> {
-    let mut has_normal_component = false;
-    for component in path.components() {
-        match component {
-            Component::Normal(_) => has_normal_component = true,
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(Error::Archive("unsafe archive path".to_owned()));
-            }
-        }
-    }
-    if !has_normal_component || path.as_os_str().as_bytes().contains(&0) {
-        return Err(Error::Archive("unsafe archive path".to_owned()));
-    }
-    Ok(())
-}
-
-fn replace_references(staged: &Path, destination: &Path, transaction: &Path) -> Result<()> {
-    replace_references_with_rename(staged, destination, transaction, |from, to| {
-        std::fs::rename(from, to)
-    })
-}
-
-fn replace_references_with_rename<F>(
-    staged: &Path,
-    destination: &Path,
-    transaction: &Path,
-    rename: F,
-) -> Result<()>
-where
-    F: FnMut(&Path, &Path) -> std::io::Result<()>,
-{
-    replace_references_with_io(staged, destination, transaction, rename, |path| {
-        std::fs::remove_dir_all(path)
-    })
-}
-
-fn replace_references_with_io<F, C>(
-    staged: &Path,
-    destination: &Path,
-    transaction: &Path,
-    mut rename: F,
-    mut cleanup: C,
-) -> Result<()>
-where
-    F: FnMut(&Path, &Path) -> std::io::Result<()>,
-    C: FnMut(&Path) -> std::io::Result<()>,
-{
-    let had_previous = existing_references_dir(destination)?;
-    let backup = if had_previous {
-        Some(persistent_backup_path(transaction)?)
-    } else {
-        None
-    };
-    if let Some(backup) = &backup {
-        rename(destination, backup)?;
-    }
-
-    match rename(staged, destination) {
-        Ok(()) => {
-            if let Some(backup) = backup {
-                cleanup(&backup).map_err(|source| Error::Cleanup {
-                    path: backup.clone(),
-                    source,
-                })?;
-            }
-            Ok(())
-        }
-        Err(error) => {
-            if let Some(backup) = backup
-                && let Err(rollback) = rename(&backup, destination)
-            {
-                return Err(Error::InvalidInput(format!(
-                    "definitions transaction failed: activation error: {error}; rollback error: {rollback}; previous definitions preserved at {}",
-                    backup.display()
-                )));
-            }
-            Err(Error::Io(error))
-        }
-    }
-}
-
-fn persistent_backup_path(transaction: &Path) -> Result<PathBuf> {
-    let name = transaction
-        .file_name()
-        .ok_or_else(|| Error::InvalidInput("transaction directory has no name".to_owned()))?;
-    let mut backup_name = name.to_os_string();
-    backup_name.push(".previous");
-    let backup = transaction.with_file_name(backup_name);
-    match std::fs::symlink_metadata(&backup) {
-        Ok(_) => Err(Error::InvalidInput(format!(
-            "backup destination already exists: {}",
-            backup.display()
-        ))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(backup),
-        Err(error) => Err(Error::Io(error)),
-    }
-}
-
-fn archive_error(error: impl std::fmt::Display) -> Error {
-    Error::Archive(error.to_string())
+    crate::update::update_definitions(&client, config, LocalDefinitions::Keep).await?;
+    Ok(
+        "Initializing release-installer\n  Create Directory\n✓ Done\n  Downloading references\n"
+            .to_owned(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::{
-        Cli, Commands, ListArgs, replace_references_with_io, replace_references_with_rename,
-        run_with_api_base_inner,
-    };
+    use super::{Cli, Commands, ListArgs, run_with_api_base_inner};
     use crate::config::Config;
     use crate::definitions::Reference;
 
@@ -680,121 +537,5 @@ mod tests {
 
         assert_eq!(output, "");
         mock.assert_async().await;
-    }
-
-    #[test]
-    fn activation_failure_restores_previous_definitions() {
-        let temp = tempfile::tempdir().unwrap();
-        let transaction = temp.path().join("transaction");
-        let staged = transaction.join("staged");
-        let destination = temp.path().join("references");
-        std::fs::create_dir_all(&staged).unwrap();
-        std::fs::create_dir_all(&destination).unwrap();
-        std::fs::write(destination.join("hugo.yaml"), b"previous definitions").unwrap();
-        std::fs::write(staged.join("hugo.yaml"), b"new definitions").unwrap();
-        let mut rename_calls = 0;
-
-        let result =
-            replace_references_with_rename(&staged, &destination, &transaction, |from, to| {
-                rename_calls += 1;
-                if rename_calls == 2 {
-                    Err(std::io::Error::other("injected activation failure"))
-                } else {
-                    std::fs::rename(from, to)
-                }
-            });
-
-        assert!(matches!(result, Err(crate::Error::Io(_))));
-        assert_eq!(rename_calls, 3, "backup, activation, and rollback");
-        assert_eq!(
-            std::fs::read(destination.join("hugo.yaml")).unwrap(),
-            b"previous definitions"
-        );
-        assert_eq!(
-            std::fs::read(staged.join("hugo.yaml")).unwrap(),
-            b"new definitions"
-        );
-        assert!(!temp.path().join("transaction.previous").exists());
-    }
-
-    #[test]
-    fn cleanup_failure_after_activation_is_checked_without_rollback() {
-        let temp = tempfile::tempdir().unwrap();
-        let transaction = tempfile::Builder::new()
-            .prefix(".ri-init-test-")
-            .tempdir_in(temp.path())
-            .unwrap();
-        let staged = transaction.path().join("staged");
-        let destination = temp.path().join("references");
-        std::fs::create_dir_all(&staged).unwrap();
-        std::fs::create_dir_all(&destination).unwrap();
-        std::fs::write(destination.join("hugo.yaml"), b"previous definitions").unwrap();
-        std::fs::write(staged.join("hugo.yaml"), b"new definitions").unwrap();
-        let mut backup_name = transaction.path().file_name().unwrap().to_os_string();
-        backup_name.push(".previous");
-        let backup = transaction.path().with_file_name(backup_name);
-
-        let error = replace_references_with_io(
-            &staged,
-            &destination,
-            transaction.path(),
-            |from, to| std::fs::rename(from, to),
-            |_| Err(std::io::Error::other("injected init cleanup failure")),
-        )
-        .unwrap_err();
-
-        assert!(error.to_string().contains("injected init cleanup failure"));
-        assert!(error.to_string().contains(&backup.display().to_string()));
-        assert_eq!(
-            std::fs::read(destination.join("hugo.yaml")).unwrap(),
-            b"new definitions"
-        );
-        assert_eq!(
-            std::fs::read(backup.join("hugo.yaml")).unwrap(),
-            b"previous definitions"
-        );
-    }
-
-    #[test]
-    fn double_activation_and_rollback_failure_preserves_sibling_backup() {
-        let temp = tempfile::tempdir().unwrap();
-        let transaction = tempfile::tempdir_in(temp.path()).unwrap();
-        let staged = transaction.path().join("staged");
-        let destination = temp.path().join("references");
-        std::fs::create_dir_all(&staged).unwrap();
-        std::fs::create_dir_all(&destination).unwrap();
-        std::fs::write(destination.join("hugo.yaml"), b"previous definitions").unwrap();
-        std::fs::write(staged.join("hugo.yaml"), b"new definitions").unwrap();
-        let mut backup_name = transaction.path().file_name().unwrap().to_os_string();
-        backup_name.push(".previous");
-        let backup = transaction.path().with_file_name(backup_name);
-        let mut rename_calls = 0;
-
-        let result = replace_references_with_rename(
-            &staged,
-            &destination,
-            transaction.path(),
-            |from, to| {
-                rename_calls += 1;
-                match rename_calls {
-                    2 => Err(std::io::Error::other("injected activation failure")),
-                    3 => Err(std::io::Error::other("injected rollback failure")),
-                    _ => std::fs::rename(from, to),
-                }
-            },
-        );
-        let message = result.unwrap_err().to_string();
-        drop(transaction);
-
-        assert_eq!(rename_calls, 3, "backup, activation, and rollback");
-        assert_eq!(
-            std::fs::read(backup.join("hugo.yaml")).unwrap(),
-            b"previous definitions",
-            "the only previous copy must survive transaction cleanup"
-        );
-        assert!(!destination.exists());
-        assert!(message.contains("injected activation failure"));
-        assert!(message.contains("injected rollback failure"));
-        assert!(message.contains(&backup.display().to_string()));
     }
 }

@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -12,13 +12,16 @@ use clap::Parser;
 use crate::build_info::BUILD;
 use crate::cli::{Cli, Commands};
 use crate::config::Config;
-use crate::definitions::{load_installed, load_reference, myself_reference};
-use crate::install::{InstallOptions, install};
+use crate::definitions::{definition_name, load_installed, myself_reference, parse_reference};
+use crate::fsutil::{atomic_write, cleanup_directories};
+use crate::install::{InstallOptions, install_checked};
+use crate::platform::{host_arch, host_os};
 use crate::release::{Release, default_link_path, versioned_binary_path};
-use crate::{Error, Result, archive, network};
+use crate::{Error, Result, network};
 
 const DEFINITIONS_ARCHIVE: &str = "ri-releases-definitions.tar.gz";
 const GITHUB_API_BASE: &str = "https://api.github.com";
+const DEFINITION_MODE: u32 = 0o644;
 const EXECUTABLE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
@@ -77,20 +80,28 @@ where
     if BUILD.version != latest.as_str() || options.force {
         let mut release = Release::new(config, "myself", &latest)?;
         let install_options = InstallOptions {
-            os: default_os(),
-            arch: default_arch(),
+            os: host_os(),
+            arch: host_arch(),
             path: options.path.clone(),
             default: true,
             force: options.force,
         };
-        install(&mut release, &install_options, home).await?;
+        // Checking the staged binary keeps a release that cannot run from replacing this one.
+        let installed = install_checked(&mut release, &install_options, home, async |binary| {
+            validate_executable_version(binary, &latest).await
+        })
+        .await;
+        match installed {
+            Err(Error::Committed(leftovers)) => log::warn!("{leftovers}"),
+            result => result?,
+        }
         let binary = validate_installed_binary(&release, &latest, &options.path, home).await?;
         let filtered = reexec_args(args);
         reexec(&binary, &filtered)?;
         return Ok(());
     }
 
-    update_definitions(client, config).await
+    update_definitions(client, config, LocalDefinitions::Discard).await
 }
 
 // Use the CLI's own Clap definition so short-option values keep their meaning.
@@ -134,6 +145,9 @@ fn canonical_reexec_args(args: &[OsString], semantics: &UpdateSemantics) -> Vec<
     filtered
 }
 
+/// Builds the arguments for the newly installed `ri`.
+///
+/// It only refreshes definitions: repeating `update --force` would re-execute forever.
 pub fn reexec_args(args: &[OsString]) -> Vec<OsString> {
     if let Some(original) = update_semantics(args) {
         return canonical_reexec_args(args, &original);
@@ -144,25 +158,6 @@ pub fn reexec_args(args: &[OsString]) -> Vec<OsString> {
         return canonical_reexec_args(&filtered, &original);
     }
     filtered
-}
-
-fn default_os() -> String {
-    match std::env::consts::OS {
-        "macos" => "darwin",
-        other => other,
-    }
-    .to_owned()
-}
-
-fn default_arch() -> String {
-    match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        "x86" => "386",
-        "arm" => "arm",
-        other => other,
-    }
-    .to_owned()
 }
 
 fn validate_update_version(version: &str) -> Result<()> {
@@ -253,37 +248,37 @@ async fn validate_executable_version_with_timeout(
     expected: &str,
     timeout: Duration,
 ) -> Result<()> {
+    // `ri version` prints this line first; see `cli::version`.
     let mut command = tokio::process::Command::new(binary);
     command.arg("version").kill_on_drop(true);
     let output = tokio::time::timeout(timeout, command.output())
         .await
         .map_err(|_| {
             Error::InvalidInput(format!(
-                "installed update binary version check timed out after {} ms",
+                "update binary version check timed out after {} ms",
                 timeout.as_millis()
             ))
-        })??;
+        })?
+        .map_err(|error| Error::Io(error).at(binary))?;
     if !output.status.success() {
         return Err(Error::InvalidInput(format!(
-            "installed update binary version check exited with {}",
+            "update binary version check exited with {}",
             output.status
         )));
     }
     let stdout = String::from_utf8(output.stdout).map_err(|error| {
         Error::InvalidInput(format!(
-            "installed update binary version output is not UTF-8: {error}"
+            "update binary version output is not UTF-8: {error}"
         ))
     })?;
     let reported = stdout
         .lines()
         .next()
         .and_then(|line| line.strip_prefix("Version: "))
-        .ok_or_else(|| {
-            Error::InvalidInput("installed update binary did not report a version".to_owned())
-        })?;
+        .ok_or_else(|| Error::InvalidInput("update binary did not report a version".to_owned()))?;
     if reported != expected {
         return Err(Error::InvalidInput(format!(
-            "installed update binary version mismatch: expected {expected}, got {reported}"
+            "update binary version mismatch: expected {expected}, got {reported}"
         )));
     }
     Ok(())
@@ -319,7 +314,18 @@ fn reexec(binary: &Path, args: &[OsString]) -> Result<()> {
     Err(Error::Io(error))
 }
 
-pub(crate) async fn update_definitions(client: &reqwest::Client, config: &Config) -> Result<()> {
+/// What happens to definitions that the published archive does not contain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalDefinitions {
+    Keep,
+    Discard,
+}
+
+pub(crate) async fn update_definitions(
+    client: &reqwest::Client,
+    config: &Config,
+    local: LocalDefinitions,
+) -> Result<()> {
     let destination = &config.references.dir;
     let parent = destination
         .parent()
@@ -327,7 +333,6 @@ pub(crate) async fn update_definitions(client: &reqwest::Client, config: &Config
         .ok_or_else(|| Error::InvalidInput("definitions destination has no parent".to_owned()))?;
     existing_definitions_dir(destination)?;
     std::fs::create_dir_all(parent)?;
-    ensure_real_directory(parent)?;
 
     let transaction = tempfile::Builder::new()
         .prefix(".ri-update-")
@@ -342,18 +347,10 @@ pub(crate) async fn update_definitions(client: &reqwest::Client, config: &Config
     let staged = transaction.path().join("references");
     std::fs::create_dir(&staged)?;
     extract_definition_archive(&archive_path, &staged)?;
-    replace_definitions(&staged, destination, transaction.path())
-}
-
-fn ensure_real_directory(path: &Path) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_dir() || metadata.file_type().is_symlink() {
-        return Err(Error::InvalidInput(format!(
-            "definitions parent is not a regular directory: {}",
-            path.display()
-        )));
+    if local == LocalDefinitions::Keep && existing_definitions_dir(destination)? {
+        copy_missing_entries(destination, &staged)?;
     }
-    Ok(())
+    replace_definitions(&staged, destination, transaction.path())
 }
 
 fn existing_definitions_dir(destination: &Path) -> Result<bool> {
@@ -369,15 +366,34 @@ fn existing_definitions_dir(destination: &Path) -> Result<bool> {
     }
 }
 
+fn copy_missing_entries(source: &Path, destination: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let target = destination.join(entry.file_name());
+        if std::fs::symlink_metadata(&target).is_ok() {
+            continue;
+        }
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            std::fs::create_dir(&target)?;
+            copy_missing_entries(&entry.path(), &target)?;
+        } else if file_type.is_symlink() {
+            std::os::unix::fs::symlink(std::fs::read_link(entry.path())?, &target)?;
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), &target).map_err(|error| Error::Io(error).at(&target))?;
+        }
+    }
+    Ok(())
+}
+
 fn extract_definition_archive(archive_path: &Path, destination: &Path) -> Result<()> {
     let file = std::fs::File::open(archive_path)?;
     let decoder = flate2::read::GzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
-    let mut names = Vec::new();
     let mut seen = HashSet::new();
 
     for entry in archive.entries().map_err(archive_error)? {
-        let entry = entry.map_err(archive_error)?;
+        let mut entry = entry.map_err(archive_error)?;
         let path = entry.path().map_err(archive_error)?.into_owned();
         validate_definition_path(&path)?;
         if !entry.header().entry_type().is_file()
@@ -387,38 +403,26 @@ fn extract_definition_archive(archive_path: &Path, destination: &Path) -> Result
         {
             continue;
         }
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| Error::Archive("definition name is not UTF-8".to_owned()))?
-            .to_owned();
+        let name = definition_name(&path)?.to_owned();
         if !seen.insert(name.clone()) {
-            return Err(Error::Archive(format!(
-                "duplicate definition basename: {name}"
-            )));
+            return Err(Error::Archive(format!("duplicate definition: {name}")));
         }
-        names.push(name);
+        let mut contents = Vec::new();
+        entry.read_to_end(&mut contents).map_err(archive_error)?;
+        parse_reference(&contents).map_err(|error| {
+            Error::InvalidInput(format!("invalid definition {name}.yaml: {error}"))
+        })?;
+        atomic_write(
+            &destination.join(format!("{name}.yaml")),
+            &contents,
+            DEFINITION_MODE,
+        )?;
     }
 
-    if names.is_empty() {
+    if seen.is_empty() {
         return Err(Error::Archive(
             "definitions archive contains no YAML definitions".to_owned(),
         ));
-    }
-
-    let mut logical_names = HashSet::new();
-    for name in names {
-        let output = destination.join(&name);
-        archive::extract_archive(archive_path, &name, &output)?;
-        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o644))?;
-        let reference = load_reference(&output)
-            .map_err(|error| Error::InvalidInput(format!("invalid definition {name}: {error}")))?;
-        crate::definitions::validate_definition_activation(
-            Path::new(&name),
-            &reference,
-            &mut logical_names,
-        )
-        .map_err(|error| Error::InvalidInput(format!("invalid definition {name}: {error}")))?;
     }
     Ok(())
 }
@@ -465,7 +469,7 @@ fn replace_definitions_with_io<F, C>(
     destination: &Path,
     transaction: &Path,
     mut rename: F,
-    mut cleanup: C,
+    cleanup: C,
 ) -> Result<()>
 where
     F: FnMut(&Path, &Path) -> std::io::Result<()>,
@@ -482,20 +486,13 @@ where
     }
 
     match rename(staged, destination) {
-        Ok(()) => {
-            if let Some(backup) = backup {
-                cleanup(&backup).map_err(|source| Error::Cleanup {
-                    path: backup.clone(),
-                    source,
-                })?;
-            }
-            Ok(())
-        }
+        Ok(()) => cleanup_directories(backup.as_deref(), cleanup)
+            .map_err(|error| Error::Committed(Box::new(error))),
         Err(error) => {
             if let Some(backup) = backup
                 && let Err(rollback) = rename(&backup, destination)
             {
-                return Err(Error::InvalidInput(format!(
+                return Err(Error::Rollback(format!(
                     "definitions transaction failed: activation error: {error}; rollback error: {rollback}; previous definitions preserved at {}",
                     backup.display()
                 )));
@@ -933,6 +930,154 @@ mod tests {
         checksum_mock.assert_async().await;
     }
 
+    /// Serves one ri release whose binary reports `reported`.
+    async fn serve_release(server: &httpmock::MockServer, version: &str, reported: &str) {
+        let binary = version_script(reported);
+        let mut release = Release::new(&Config::defaults(Path::new("/")), "myself", version)
+            .unwrap()
+            .installed
+            .spec;
+        let reference = crate::definitions::myself_reference(&Config::defaults(Path::new("/")));
+        release.os = crate::platform::host_os();
+        release.arch = match crate::platform::host_arch().as_str() {
+            "arm" => "armv7".to_owned(),
+            other => other.to_owned(),
+        };
+        let asset = crate::template::render(&reference.spec.file.src, &release).unwrap();
+        let checksum = format!("{}  {asset}\n", hex::encode(Sha256::digest(&binary)));
+        let checksum_file =
+            crate::template::render(&reference.spec.checksum.file, &release).unwrap();
+        for (path, body) in [(asset, binary), (checksum_file, checksum.into_bytes())] {
+            server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::GET)
+                        .path(format!("/releases/download/{version}/{path}"));
+                    then.status(200).body(body);
+                })
+                .await;
+        }
+        server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/repos/golgoth31/release-installer/releases");
+                then.status(200)
+                    .json_body(serde_json::json!([{ "tag_name": version }]));
+            })
+            .await;
+    }
+
+    /// Returns whether the update succeeded and whether it re-executed the new binary.
+    async fn run_update(
+        server: &httpmock::MockServer,
+        home: &Path,
+        force: bool,
+    ) -> (Result<()>, bool) {
+        let bin = home.join("bin");
+        let config = test_config(home, &server.base_url(), &server.base_url());
+        let mut reexecuted = false;
+        let result = update_with_reexec(
+            &crate::network::client().unwrap(),
+            &config,
+            &UpdateOptions {
+                path: bin.clone(),
+                force,
+            },
+            home,
+            &server.base_url(),
+            &update_args(&bin),
+            |_, _| {
+                reexecuted = true;
+                Ok(())
+            },
+        )
+        .await;
+        (result, reexecuted)
+    }
+
+    #[tokio::test]
+    async fn self_update_runs_for_a_new_version_or_with_force() {
+        for (version, force, expected) in [
+            (BUILD.version, false, false),
+            (BUILD.version, true, true),
+            ("v9.9.9", false, true),
+            ("v9.9.9", true, true),
+        ] {
+            let server = httpmock::MockServer::start_async().await;
+            serve_release(&server, version, version).await;
+            let archive = definitions_archive(&[("hugo.yaml", reference_yaml("hugo").as_bytes())]);
+            server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::GET)
+                        .path("/releases/download/latest/ri-releases-definitions.tar.gz");
+                    then.status(200).body(archive);
+                })
+                .await;
+            let temp = tempfile::tempdir().unwrap();
+
+            let (result, reexecuted) = run_update(&server, temp.path(), force).await;
+
+            result.unwrap();
+            assert_eq!(reexecuted, expected, "version {version}, force {force}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_self_update_keeps_the_working_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let good = httpmock::MockServer::start_async().await;
+        serve_release(&good, "v9.0.0", "v9.0.0").await;
+        run_update(&good, home, true).await.0.unwrap();
+        let bad = httpmock::MockServer::start_async().await;
+        serve_release(&bad, "v9.9.9", "master").await;
+
+        let (result, reexecuted) = run_update(&bad, home, false).await;
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("expected v9.9.9, got master"), "{error}");
+        assert!(!reexecuted);
+        let bin = home.join("bin");
+        assert_eq!(
+            std::fs::read_link(bin.join("ri")).unwrap(),
+            bin.join("ri_v9.0.0")
+        );
+        assert_eq!(
+            std::fs::read(bin.join("ri_v9.0.0")).unwrap(),
+            version_script("v9.0.0")
+        );
+        assert!(!bin.join("ri_v9.9.9").exists());
+        let releases = Config::defaults(home).releases.dir.join("myself");
+        assert_eq!(
+            std::fs::read_to_string(releases.join("default")).unwrap(),
+            "v9.0.0"
+        );
+        assert!(!releases.join("v9.9.9.yaml").exists());
+    }
+
+    #[tokio::test]
+    async fn a_binary_that_fails_after_reporting_its_version_is_rejected() {
+        let mut script = version_script("v9.9.9");
+        script.extend_from_slice(b"exit 1\n");
+        let fixture = InstalledBinaryFixture::new("v9.9.9", &script, 0o755);
+
+        let error = fixture.validate("v9.9.9").await.unwrap_err();
+
+        assert!(error.to_string().contains("exited with"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_link_to_another_version_is_rejected_before_reexec() {
+        let fixture = InstalledBinaryFixture::new("v9.9.9", &version_script("v9.9.9"), 0o755);
+        let other = fixture.bin.join("ri_v1.0.0");
+        std::fs::write(&other, b"other").unwrap();
+        std::fs::remove_file(fixture.bin.join("ri")).unwrap();
+        std::os::unix::fs::symlink(&other, fixture.bin.join("ri")).unwrap();
+
+        let error = fixture.validate("v9.9.9").await.unwrap_err();
+
+        assert!(error.to_string().contains("does not target"), "{error}");
+    }
+
     #[tokio::test]
     async fn executable_validation_interrupts_a_hung_binary_at_its_deadline() {
         let temp = tempfile::tempdir().unwrap();
@@ -970,11 +1115,9 @@ mod tests {
     }
 
     #[test]
-    fn update_definition_activation_rejects_filename_metadata_mismatch() {
+    fn definitions_are_stored_under_their_filename() {
         let temp = tempfile::tempdir().unwrap();
         let archive = temp.path().join("definitions.tar.gz");
-        let destination = temp.path().join("staged");
-        std::fs::create_dir(&destination).unwrap();
         let hugo = reference_yaml("hugo");
         std::fs::write(
             &archive,
@@ -982,9 +1125,12 @@ mod tests {
         )
         .unwrap();
 
-        let error = extract_definition_archive(&archive, &destination).unwrap_err();
+        extract_definition_archive(&archive, temp.path()).unwrap();
 
-        assert!(error.to_string().contains("foo.yaml"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("foo.yaml")).unwrap(),
+            hugo
+        );
     }
 
     #[test]

@@ -15,7 +15,11 @@ fn parse_update(args: &[OsString]) -> (bool, PathBuf, bool) {
     });
     let debug = cli.debug;
     match cli.command {
-        Commands::Update(update) => (update.force, update.path, debug),
+        Commands::Update(update) => (
+            update.force,
+            update.path.unwrap_or_else(|| PathBuf::from("~/bin")),
+            debug,
+        ),
         other => panic!("expected update command, got {other:?}"),
     }
 }
@@ -141,7 +145,7 @@ fn update_cli_has_the_documented_defaults() {
 
     match cli.command {
         Commands::Update(args) => {
-            assert_eq!(args.path, PathBuf::from("~/bin"));
+            assert_eq!(args.path, None, "the configuration provides the default");
             assert!(!args.force);
         }
         other => panic!("expected update command, got {other:?}"),
@@ -155,7 +159,7 @@ fn update_cli_accepts_path_and_force_flags() {
 
     match cli.command {
         Commands::Update(args) => {
-            assert_eq!(args.path, PathBuf::from("/tmp/bin"));
+            assert_eq!(args.path, Some(PathBuf::from("/tmp/bin")));
             assert!(args.force);
         }
         other => panic!("expected update command, got {other:?}"),

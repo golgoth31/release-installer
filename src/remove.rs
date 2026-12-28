@@ -1,6 +1,6 @@
 use std::path::{Component, Path, PathBuf};
 
-use crate::definitions::{InstalledRelease, load_installed};
+use crate::definitions::InstalledRelease;
 use crate::release::{Release, default_link_path, versioned_binary_path};
 use crate::{Error, Result};
 
@@ -45,7 +45,7 @@ struct RemovalPlan {
 
 impl RemovalPlan {
     fn new(release: &Release, purge: bool) -> Result<Self> {
-        let installed = load_installed(&release.paths.version_file)?;
+        let installed = release.load_manifest()?;
         validate_manifest(release, &installed)?;
         validate_absolute_base(&release.paths.install_dir)?;
 
@@ -79,7 +79,8 @@ impl RemovalPlan {
         let mut targets = Vec::new();
         add_target(&mut targets, &binary, &link_base, true)?;
         if purge_default {
-            add_target(&mut targets, &link, &link_base, false)?;
+            // The user may already have deleted the link, as with the binary.
+            add_target(&mut targets, &link, &link_base, true)?;
             add_target(
                 &mut targets,
                 &release.paths.default_file,
@@ -93,7 +94,7 @@ impl RemovalPlan {
             &release.paths.install_dir,
             false,
         )?;
-        if purge_default {
+        if purge_default && targets.iter().any(|target| target.path == link) {
             ensure_managed_link(&link, &binary)?;
         }
 
@@ -121,6 +122,7 @@ fn add_target(
                 )));
             }
             ensure_contained(root, path)?;
+            log::debug!("removing {}", path.display());
             targets.push(RemovalTarget {
                 path: path.to_path_buf(),
                 root: root.to_path_buf(),
@@ -198,6 +200,9 @@ impl StagedFile {
     }
 }
 
+/// Must end in `commit` or `rollback`: there is no `Drop` rollback, and an early return would
+/// leave the staged files in their backup directories.
+#[must_use]
 struct RemovalTransaction {
     files: Vec<StagedFile>,
 }
@@ -211,7 +216,7 @@ impl RemovalTransaction {
                 Err(error) => {
                     return match transaction.cleanup() {
                         Ok(()) => Err(error),
-                        Err(cleanup) => Err(Error::InvalidInput(format!(
+                        Err(cleanup) => Err(Error::Rollback(format!(
                             "removal staging failed: {error}; backup cleanup also failed: {cleanup}"
                         ))),
                     };
@@ -230,6 +235,7 @@ impl RemovalTransaction {
         F: FnMut(&Path) -> std::io::Result<()>,
     {
         self.cleanup_with(&mut cleanup)
+            .map_err(|error| Error::Committed(Box::new(error)))
     }
 
     fn cleanup(&mut self) -> Result<()> {
@@ -240,12 +246,10 @@ impl RemovalTransaction {
     where
         F: FnMut(&Path) -> std::io::Result<()>,
     {
-        for file in &self.files {
-            cleanup(&file.directory).map_err(|source| Error::Cleanup {
-                path: file.directory.clone(),
-                source,
-            })?;
-        }
+        crate::fsutil::cleanup_directories(
+            self.files.iter().map(|file| file.directory.as_path()),
+            cleanup,
+        )?;
         self.files.clear();
         Ok(())
     }
@@ -280,7 +284,7 @@ impl RemovalTransaction {
         if errors.is_empty() {
             return match self.cleanup() {
                 Ok(()) => operation,
-                Err(cleanup) => Error::InvalidInput(format!(
+                Err(cleanup) => Error::Rollback(format!(
                     "{operation}; backup cleanup after removal rollback also failed: {cleanup}"
                 )),
             };
@@ -293,7 +297,7 @@ impl RemovalTransaction {
             .map(|file| file.directory.display().to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        Error::InvalidInput(format!(
+        Error::Rollback(format!(
             "removal failed: {operation}; rollback failed: {}; previous files preserved at {backups}",
             errors.join("; ")
         ))
@@ -649,5 +653,31 @@ mod tests {
         );
         assert_eq!(calls, 7, "three staged files and three rollbacks");
         fixture.assert_installed();
+    }
+
+    #[test]
+    fn failed_rollback_keeps_and_reports_the_backup() {
+        let fixture = Fixture::new();
+        let mut calls = 0;
+
+        // The binary is staged, staging the link fails, and so does restoring the binary.
+        let error = remove_with_rename(&fixture.release(), true, |from: &Path, to: &Path| {
+            calls += 1;
+            if calls == 1 {
+                std::fs::rename(from, to)
+            } else {
+                Err(std::io::Error::other("injected failure"))
+            }
+        })
+        .unwrap_err()
+        .to_string();
+
+        let backup = std::fs::read_dir(fixture.home.join("bin"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.join("previous").is_file())
+            .expect("the only copy of the binary was deleted");
+        assert_eq!(std::fs::read(backup.join("previous")).unwrap(), b"binary");
+        assert!(error.contains(&backup.display().to_string()), "{error}");
     }
 }
