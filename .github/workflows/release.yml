@@ -2,50 +2,116 @@ name: Release
 
 on:
   push:
-    branches:
-      - master
+    tags:
+      - "v*"
 
 permissions:
   contents: write
-  issues: write
-  pull-requests: write
 
 jobs:
-  release-please:
-    name: Release Please
-    runs-on: ubuntu-latest
-    outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
-    steps:
-      - name: Run release-please
-        id: release
-        uses: googleapis/release-please-action@v5
-        with:
-          config-file: release-please-config.json
-          manifest-file: .release-please-manifest.json
-
-  goreleaser:
-    name: Build and release
-    needs: release-please
-    if: ${{ needs.release-please.outputs.release_created == 'true' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
+  build:
+    name: Build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: linux
+            arch: amd64
+            runner: ubuntu-latest
+            cross: false
+          - target: aarch64-unknown-linux-gnu
+            os: linux
+            arch: arm64
+            runner: ubuntu-latest
+            cross: true
+          - target: armv7-unknown-linux-gnueabihf
+            os: linux
+            arch: armv7
+            runner: ubuntu-latest
+            cross: true
+          - target: x86_64-apple-darwin
+            os: darwin
+            arch: amd64
+            runner: macos-13
+            cross: false
+          - target: aarch64-apple-darwin
+            os: darwin
+            arch: arm64
+            runner: macos-14
+            cross: false
+    env:
+      RI_VERSION: ${{ github.ref_name }}
+      RI_BUILT_BY: github-actions
+      TARGET: ${{ matrix.target }}
+      ARTIFACT_OS: ${{ matrix.os }}
+      ARTIFACT_ARCH: ${{ matrix.arch }}
     steps:
       - name: Check out the release tag
         uses: actions/checkout@v7
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          ref: ${{ needs.release-please.outputs.tag_name }}
-          fetch-depth: 0
-      - name: Set up Go
-        uses: actions/setup-go@v7
+          targets: ${{ matrix.target }}
+      - name: Set build date
+        run: echo "RI_BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
+      - name: Install cross
+        if: ${{ matrix.cross }}
+        run: cargo install cross --locked
+      - name: Build with Cargo
+        if: ${{ !matrix.cross }}
+        run: cargo build --release --target "$TARGET"
+      - name: Build with cross
+        if: ${{ matrix.cross }}
+        run: cross build --release --target "$TARGET"
+      - name: Package and verify the binary
+        run: |
+          mkdir -p dist
+          artifact="ri_${RI_VERSION}_${ARTIFACT_OS}_${ARTIFACT_ARCH}"
+          cp "target/$TARGET/release/ri" "dist/$artifact"
+          cd dist
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$artifact" > "$artifact.sha256"
+            sha256sum -c "$artifact.sha256"
+          else
+            shasum -a 256 "$artifact" > "$artifact.sha256"
+            shasum -a 256 -c "$artifact.sha256"
+          fi
+      - name: Upload the artifact
+        uses: actions/upload-artifact@v7
         with:
-          go-version-file: go.mod
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v7
+          name: ri-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Verify and publish artifacts
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
         with:
-          version: latest
-          args: release --clean
+          path: dist
+          merge-multiple: true
+      - name: Combine and verify checksums
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          cd dist
+          cat ri_*.sha256 > "ri_${VERSION}_SHA256SUMS.txt"
+          sha256sum -c "ri_${VERSION}_SHA256SUMS.txt"
+          rm ri_*.sha256
+      - name: Create or update the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          files=(dist/ri_*)
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" "${files[@]}" --clobber
+          else
+            gh release create "$VERSION" "${files[@]}" --verify-tag --generate-notes
+          fi
