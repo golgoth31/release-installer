@@ -75,11 +75,12 @@ fn config_file_overlays_defaults_and_resolves_relative_directories() {
 }
 
 #[test]
-fn absolute_state_directories_are_preserved() {
+fn absolute_state_directories_inside_the_fixed_root_are_preserved() {
     let home = tempfile::tempdir().unwrap();
     let custom = home.path().join("custom.yaml");
-    let references = home.path().join("absolute-references");
-    let releases = home.path().join("absolute-releases");
+    let state = Config::state_dir(home.path());
+    let references = state.join("absolute-references");
+    let releases = state.join("absolute-releases");
     std::fs::write(
         &custom,
         format!(
@@ -92,9 +93,99 @@ fn absolute_state_directories_are_preserved() {
 
     let config = Config::load(Some(&custom), home.path()).unwrap();
 
+    assert_eq!(config.homedir, state);
     assert_eq!(config.references.dir, references);
     assert_eq!(config.releases.dir, releases);
     assert_eq!(config.binary.dir, PathBuf::from("relative-bin"));
+}
+
+#[test]
+fn file_homedir_overrides_are_rejected() {
+    for homedir in ["", "/", "../outside", "nested/other-state"] {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir(&home).unwrap();
+        let custom = temp.path().join("custom.yaml");
+        std::fs::write(&custom, format!("homedir: {homedir:?}\n")).unwrap();
+
+        let error = Config::load(Some(&custom), &home).unwrap_err();
+
+        assert!(
+            error.to_string().contains("homedir"),
+            "unexpected error for {homedir:?}: {error}"
+        );
+        assert!(!temp.path().join("outside").exists());
+        assert!(!home.join("nested").exists());
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let outside = temp.path().join("outside");
+    let custom = temp.path().join("custom.yaml");
+    std::fs::write(
+        &custom,
+        format!("homedir: {:?}\n", outside.to_string_lossy()),
+    )
+    .unwrap();
+
+    assert!(Config::load(Some(&custom), &home).is_err());
+    assert!(!outside.exists());
+}
+
+#[test]
+fn matching_file_homedir_is_accepted_but_the_runtime_root_never_moves() {
+    let home = tempfile::tempdir().unwrap();
+    let state = Config::state_dir(home.path());
+    let custom = home.path().join("custom.yaml");
+    std::fs::write(&custom, format!("homedir: {:?}\n", state.to_string_lossy())).unwrap();
+
+    let config = Config::load(Some(&custom), home.path()).unwrap();
+
+    assert_eq!(config.homedir, state);
+    assert_eq!(config.references.dir, state.join("references"));
+    assert_eq!(config.releases.dir, state.join("releases"));
+}
+
+#[test]
+fn state_directories_outside_the_fixed_root_are_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let outside = temp.path().join("outside");
+    let custom = temp.path().join("custom.yaml");
+    std::fs::write(
+        &custom,
+        format!(
+            "references:\n  dir: {:?}\nreleases:\n  dir: ../outside-releases\n",
+            outside.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let error = Config::load(Some(&custom), &home).unwrap_err();
+
+    assert!(error.to_string().contains("state"), "{error}");
+    assert!(!outside.exists());
+    assert!(!home.join(".release-installer").exists());
+}
+
+#[test]
+fn state_directory_symlink_escapes_are_rejected_before_any_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let state = Config::state_dir(&home);
+    let outside = temp.path().join("outside");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, state.join("references")).unwrap();
+    let custom = temp.path().join("custom.yaml");
+    std::fs::write(&custom, "references:\n  dir: references\n").unwrap();
+
+    let error = Config::load(Some(&custom), &home).unwrap_err();
+
+    assert!(error.to_string().contains("state"), "{error}");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
 }
 
 #[test]

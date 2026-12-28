@@ -6,7 +6,7 @@ use ri::Error;
 use ri::config::Config;
 use ri::definitions::{
     InstalledRelease, Reference, load_installed, load_reference, migrate_json_to_yaml,
-    myself_reference,
+    myself_reference, validate_definition_activation,
 };
 
 #[test]
@@ -199,6 +199,38 @@ fn myself_reference_preserves_the_self_update_contract() {
     assert_eq!(reference.spec.available.arch.arm64, "arm64");
     assert_eq!(reference.spec.available.arch.arm, "armv7");
     reference.validate().unwrap();
+}
+
+#[test]
+fn definition_activation_requires_a_safe_matching_filename_stem() {
+    let mut reference = reference_fixture();
+    let mut names = std::collections::HashSet::new();
+
+    let mismatch =
+        validate_definition_activation(Path::new("foo.yaml"), &reference, &mut names).unwrap_err();
+    assert!(mismatch.to_string().contains("foo.yaml"), "{mismatch}");
+
+    reference.metadata.name = "../hugo".to_owned();
+    assert!(
+        validate_definition_activation(Path::new("hugo.yaml"), &reference, &mut names).is_err()
+    );
+    reference.metadata.name = "..\\hugo".to_owned();
+    assert!(
+        validate_definition_activation(Path::new("hugo.yaml"), &reference, &mut names).is_err()
+    );
+}
+
+#[test]
+fn definition_activation_rejects_duplicate_logical_names() {
+    let reference = reference_fixture();
+    let mut names = std::collections::HashSet::new();
+    validate_definition_activation(Path::new("hugo.yaml"), &reference, &mut names).unwrap();
+
+    let error =
+        validate_definition_activation(Path::new("nested/hugo.yaml"), &reference, &mut names)
+            .unwrap_err();
+
+    assert!(error.to_string().contains("duplicate"), "{error}");
 }
 
 #[test]

@@ -21,7 +21,7 @@ fn parse_update(args: &[OsString]) -> (bool, PathBuf, bool) {
 }
 
 #[test]
-fn force_flags_are_not_reexecuted() {
+fn self_update_reexec_is_definitions_only_and_drops_force() {
     let args = vec![
         OsString::from("ri"),
         OsString::from("update"),
@@ -33,18 +33,36 @@ fn force_flags_are_not_reexecuted() {
 
     let filtered = ri::update::reexec_args(&args);
 
-    assert!(!filtered.contains(&OsString::from("--force")));
-    assert!(!filtered.contains(&OsString::from("-f")));
-    assert!(filtered.contains(&OsString::from("--path")));
+    assert_eq!(
+        filtered,
+        vec![OsString::from("ri"), OsString::from("update-definitions")]
+    );
+}
+
+#[test]
+fn definitions_only_reexec_preserves_config_and_debug() {
+    let args = vec![
+        OsString::from("ri"),
+        OsString::from("--config"),
+        OsString::from("/tmp/custom.yaml"),
+        OsString::from("--debug"),
+        OsString::from("update"),
+        OsString::from("--force"),
+    ];
+
+    let filtered = ri::update::reexec_args(&args);
+
     assert_eq!(
         filtered,
         vec![
             OsString::from("ri"),
-            OsString::from("update"),
-            OsString::from("--path"),
-            OsString::from("/tmp/bin"),
+            OsString::from("--config"),
+            OsString::from("/tmp/custom.yaml"),
+            OsString::from("--debug"),
+            OsString::from("update-definitions"),
         ]
     );
+    assert!(Cli::try_parse_from(&filtered).is_ok());
 }
 
 #[test]
@@ -83,13 +101,15 @@ fn reexec_filter_preserves_clap_option_semantics() {
         assert_eq!(original_path, PathBuf::from(expected_path));
 
         let filtered = ri::update::reexec_args(&args);
-        if !original_force {
-            assert_eq!(filtered, args, "no-force arguments must be preserved");
-        }
-        let (filtered_force, filtered_path, filtered_debug) = parse_update(&filtered);
-        assert!(!filtered_force, "force survived in {filtered:?}");
-        assert_eq!(filtered_path, original_path);
-        assert_eq!(filtered_debug, original_debug);
+        assert_eq!(filtered.last(), Some(&OsString::from("update-definitions")));
+        assert!(!filtered.contains(&OsString::from("--force")));
+        assert!(!filtered.contains(&OsString::from("-f")));
+        assert!(!filtered.contains(&OsString::from("--path")));
+        assert_eq!(
+            filtered.contains(&OsString::from("--debug")),
+            original_debug
+        );
+        assert!(Cli::try_parse_from(&filtered).is_ok(), "{filtered:?}");
     }
 }
 
@@ -106,12 +126,13 @@ fn attached_path_containing_f_is_not_treated_as_a_force_cluster() {
 
     assert_eq!(
         filtered,
-        vec![
-            OsString::from("ri"),
-            OsString::from("update"),
-            OsString::from("-p/tmp/foo"),
-        ]
+        vec![OsString::from("ri"), OsString::from("update-definitions")]
     );
+}
+
+#[test]
+fn definitions_only_command_is_accepted_for_one_shot_reexec() {
+    assert!(Cli::try_parse_from(["ri", "update-definitions"]).is_ok());
 }
 
 #[test]

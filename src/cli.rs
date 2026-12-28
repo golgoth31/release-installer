@@ -1,13 +1,14 @@
 use std::collections::HashSet;
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
 use walkdir::WalkDir;
 
 use crate::config::Config;
-use crate::definitions::{Reference, load_reference};
+use crate::definitions::{Reference, load_definition, load_reference};
 use crate::release::Release;
 use crate::{Error, Result};
 
@@ -30,6 +31,8 @@ pub enum Commands {
     Init,
     Install(InstallArgs),
     Update(UpdateArgs),
+    #[command(hide = true)]
+    UpdateDefinitions,
     #[command(alias = "remove")]
     Clean(CleanArgs),
     List(ListArgs),
@@ -95,15 +98,27 @@ pub async fn run(cli: Cli) -> crate::Result<()> {
 }
 
 async fn run_with_api_base(cli: Cli, api_base: &str) -> Result<String> {
-    let home = dirs::home_dir()
-        .ok_or_else(|| Error::InvalidInput("unable to determine home directory".to_owned()))?;
+    run_with_api_base_inner(cli, api_base, None).await
+}
+
+async fn run_with_api_base_inner(
+    cli: Cli,
+    api_base: &str,
+    isolated_home: Option<&Path>,
+) -> Result<String> {
+    if matches!(&cli.command, Commands::Version) {
+        return Ok(version());
+    }
+
+    let home = match isolated_home {
+        Some(home) => home.to_path_buf(),
+        None => dirs::home_dir()
+            .ok_or_else(|| Error::InvalidInput("unable to determine home directory".to_owned()))?,
+    };
     let config = Config::load(cli.config.as_deref(), &home)?;
 
     match cli.command {
-        Commands::Init => {
-            init(&config).await?;
-            Ok(String::new())
-        }
+        Commands::Init => init(&config).await,
         Commands::Install(args) => {
             let mut release = Release::new(&config, &args.release, &args.version)?;
             release.installed.api_version = args.api_version;
@@ -122,15 +137,18 @@ async fn run_with_api_base(cli: Cli, api_base: &str) -> Result<String> {
                 path: args.path,
                 force: args.force,
             };
-            crate::update::update(&reqwest::Client::new(), &config, &options, &home).await?;
-            Ok(format!(
-                "\n» Current ri version: {}\nNo need to update ri binary\nUpdating reference definitions\n✓ Done\n",
-                crate::build_info::BUILD.version
-            ))
+            let client = crate::network::client()?;
+            crate::update::update(&client, &config, &options, &home).await?;
+            Ok(update_output())
+        }
+        Commands::UpdateDefinitions => {
+            let client = crate::network::client()?;
+            crate::update::update_definitions(&client, &config).await?;
+            Ok(update_output())
         }
         Commands::Clean(args) => clean(&config, &args),
         Commands::List(args) => list(&config, &args, api_base).await,
-        Commands::Version => Ok(version(&config)),
+        Commands::Version => Ok(version()),
     }
 }
 
@@ -141,7 +159,7 @@ fn install_output(report: &crate::install::InstallReport) -> String {
         report.version,
         report.os,
         report.arch,
-        report.default,
+        report.default_requested,
         report.path.display()
     );
     if report.reused {
@@ -195,11 +213,18 @@ fn clean(config: &Config, args: &CleanArgs) -> Result<String> {
     Ok(output)
 }
 
-fn version(_config: &Config) -> String {
+fn version() -> String {
     let build = crate::build_info::BUILD;
     format!(
         "Version: {}\nBuild date: {}\nBuild by: {}\n",
         build.version, build.date, build.built_by
+    )
+}
+
+fn update_output() -> String {
+    format!(
+        "\n» Current ri version: {}\nNo need to update ri binary\nUpdating reference definitions\n✓ Done\n",
+        crate::build_info::BUILD.version
     )
 }
 
@@ -267,7 +292,7 @@ fn local_references(config: &Config) -> Result<Vec<Reference>> {
         }
     }
     paths.sort();
-    paths.iter().map(|path| load_reference(path)).collect()
+    paths.iter().map(|path| load_definition(path)).collect()
 }
 
 fn list_installed_versions(config: &Config, name: &str, noformat: bool) -> Result<String> {
@@ -300,7 +325,7 @@ async fn list_github_versions(
 ) -> Result<String> {
     let release = Release::new(config, name, "")?;
     let default = release.default_version()?;
-    let client = reqwest::Client::new();
+    let client = crate::network::client()?;
     let versions = crate::network::github_versions_at(
         &client,
         api_base,
@@ -333,7 +358,8 @@ fn format_version(version: &str, default: Option<&str>, noformat: bool) -> Strin
     }
 }
 
-async fn init(config: &Config) -> Result<()> {
+async fn init(config: &Config) -> Result<String> {
+    let mut output = String::from("Initializing release-installer\n  Create Directory\n");
     tokio::fs::create_dir_all(&config.releases.dir).await?;
     let references_parent = config
         .references
@@ -343,6 +369,7 @@ async fn init(config: &Config) -> Result<()> {
         .ok_or_else(|| Error::InvalidInput("references destination has no parent".to_owned()))?;
     tokio::fs::create_dir_all(references_parent).await?;
     existing_references_dir(&config.references.dir)?;
+    output.push_str("✓ Done\n  Downloading references\n");
 
     let transaction = tempfile::Builder::new()
         .prefix(".ri-init-")
@@ -352,12 +379,14 @@ async fn init(config: &Config) -> Result<()> {
         "{}/releases/download/latest/{DEFINITIONS_ARCHIVE}",
         config.references.repo.trim_end_matches('/')
     );
-    crate::network::download(&reqwest::Client::new(), &url, &archive).await?;
+    let client = crate::network::client()?;
+    crate::network::download(&client, &url, &archive).await?;
 
     let staged = transaction.path().join("references");
     tokio::fs::create_dir_all(&staged).await?;
     extract_definition_archive(&archive, &staged)?;
-    replace_references(&staged, &config.references.dir, transaction.path())
+    replace_references(&staged, &config.references.dir, transaction.path())?;
+    Ok(output)
 }
 
 fn existing_references_dir(destination: &Path) -> Result<bool> {
@@ -408,11 +437,21 @@ fn extract_definition_archive(archive_path: &Path, destination: &Path) -> Result
         ));
     }
 
+    let mut logical_names = HashSet::new();
     for name in names {
         let output = destination.join(&name);
         crate::archive::extract_archive(archive_path, &name, &output)?;
-        load_reference(&output)
+        let mut permissions = std::fs::metadata(&output)?.permissions();
+        permissions.set_mode(0o644);
+        std::fs::set_permissions(&output, permissions)?;
+        let reference = load_reference(&output)
             .map_err(|error| Error::InvalidInput(format!("invalid definition {name}: {error}")))?;
+        crate::definitions::validate_definition_activation(
+            Path::new(&name),
+            &reference,
+            &mut logical_names,
+        )
+        .map_err(|error| Error::InvalidInput(format!("invalid definition {name}: {error}")))?;
     }
     Ok(())
 }
@@ -444,10 +483,26 @@ fn replace_references_with_rename<F>(
     staged: &Path,
     destination: &Path,
     transaction: &Path,
-    mut rename: F,
+    rename: F,
 ) -> Result<()>
 where
     F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    replace_references_with_io(staged, destination, transaction, rename, |path| {
+        std::fs::remove_dir_all(path)
+    })
+}
+
+fn replace_references_with_io<F, C>(
+    staged: &Path,
+    destination: &Path,
+    transaction: &Path,
+    mut rename: F,
+    mut cleanup: C,
+) -> Result<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+    C: FnMut(&Path) -> std::io::Result<()>,
 {
     let had_previous = existing_references_dir(destination)?;
     let backup = if had_previous {
@@ -462,7 +517,10 @@ where
     match rename(staged, destination) {
         Ok(()) => {
             if let Some(backup) = backup {
-                let _ = std::fs::remove_dir_all(backup);
+                cleanup(&backup).map_err(|source| Error::Cleanup {
+                    path: backup.clone(),
+                    source,
+                })?;
             }
             Ok(())
         }
@@ -505,12 +563,16 @@ fn archive_error(error: impl std::fmt::Display) -> Error {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Cli, Commands, ListArgs, replace_references_with_rename, run_with_api_base};
+    use super::{
+        Cli, Commands, ListArgs, replace_references_with_io, replace_references_with_rename,
+        run_with_api_base_inner,
+    };
     use crate::config::Config;
     use crate::definitions::Reference;
 
     struct TestContext {
         _temp: tempfile::TempDir,
+        home: PathBuf,
         config_path: PathBuf,
         references_dir: PathBuf,
     }
@@ -527,6 +589,7 @@ mod tests {
             )
             .expect("failed to write test config");
             Self {
+                home: temp.path().to_path_buf(),
                 _temp: temp,
                 config_path,
                 references_dir,
@@ -582,9 +645,13 @@ mod tests {
         let context = TestContext::new();
         context.write_reference("hugo", "gohugoio", "hugo");
 
-        let output = run_with_api_base(context.list_cli("hugo", 2), &server.base_url())
-            .await
-            .unwrap();
+        let output = run_with_api_base_inner(
+            context.list_cli("hugo", 2),
+            &server.base_url(),
+            Some(&context.home),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(output, "v0.150.0\nv0.149.0\n");
         mock.assert_async().await;
@@ -603,9 +670,13 @@ mod tests {
         let context = TestContext::new();
         context.write_reference("empty", "owner", "empty");
 
-        let output = run_with_api_base(context.list_cli("empty", 5), &server.base_url())
-            .await
-            .unwrap();
+        let output = run_with_api_base_inner(
+            context.list_cli("empty", 5),
+            &server.base_url(),
+            Some(&context.home),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(output, "");
         mock.assert_async().await;
@@ -644,6 +715,44 @@ mod tests {
             b"new definitions"
         );
         assert!(!temp.path().join("transaction.previous").exists());
+    }
+
+    #[test]
+    fn cleanup_failure_after_activation_is_checked_without_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let transaction = tempfile::Builder::new()
+            .prefix(".ri-init-test-")
+            .tempdir_in(temp.path())
+            .unwrap();
+        let staged = transaction.path().join("staged");
+        let destination = temp.path().join("references");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(destination.join("hugo.yaml"), b"previous definitions").unwrap();
+        std::fs::write(staged.join("hugo.yaml"), b"new definitions").unwrap();
+        let mut backup_name = transaction.path().file_name().unwrap().to_os_string();
+        backup_name.push(".previous");
+        let backup = transaction.path().with_file_name(backup_name);
+
+        let error = replace_references_with_io(
+            &staged,
+            &destination,
+            transaction.path(),
+            |from, to| std::fs::rename(from, to),
+            |_| Err(std::io::Error::other("injected init cleanup failure")),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("injected init cleanup failure"));
+        assert!(error.to_string().contains(&backup.display().to_string()));
+        assert_eq!(
+            std::fs::read(destination.join("hugo.yaml")).unwrap(),
+            b"new definitions"
+        );
+        assert_eq!(
+            std::fs::read(backup.join("hugo.yaml")).unwrap(),
+            b"previous definitions"
+        );
     }
 
     #[test]

@@ -4,29 +4,38 @@ use walkdir::WalkDir;
 
 use crate::config::Config;
 use crate::definitions::{
-    InstalledRelease, InstalledReleaseSpec, Metadata, Reference, load_installed, load_reference,
+    InstalledRelease, InstalledReleaseSpec, Metadata, Reference, load_definition, load_installed,
     myself_reference,
 };
 use crate::fsutil::ensure_within;
 use crate::{Error, Result};
 
+fn effective_link_relative(binary_name: &str, link: &str) -> Result<PathBuf> {
+    let relative = if link.is_empty() {
+        PathBuf::from(binary_name)
+    } else {
+        PathBuf::from(link)
+    };
+    ensure_within(Path::new("/"), &relative)?;
+    Ok(relative)
+}
+
 pub(crate) fn versioned_binary_path(
     install_dir: &Path,
     binary_name: &str,
+    link: &str,
     version: &str,
 ) -> Result<PathBuf> {
-    let relative = PathBuf::from(format!("{binary_name}_{version}"));
+    let mut relative = effective_link_relative(binary_name, link)?.into_os_string();
+    relative.push(format!("_{version}"));
+    let relative = PathBuf::from(relative);
     ensure_within(install_dir, &relative)?;
     Ok(install_dir.join(relative))
 }
 
 pub(crate) fn default_link_path(base: &Path, binary_name: &str, link: &str) -> Result<PathBuf> {
-    let relative = if link.is_empty() {
-        Path::new(binary_name)
-    } else {
-        Path::new(link)
-    };
-    ensure_within(base, relative)?;
+    let relative = effective_link_relative(binary_name, link)?;
+    ensure_within(base, &relative)?;
     Ok(base.join(relative))
 }
 
@@ -42,6 +51,7 @@ pub struct Release {
     pub reference: Reference,
     pub installed: InstalledRelease,
     pub paths: ReleasePaths,
+    pub(crate) config: Config,
 }
 
 impl Release {
@@ -57,7 +67,7 @@ impl Release {
         } else {
             ensure_within(&config.references.dir, Path::new(&format!("{name}.yaml")))?;
             let reference_file = config.references.dir.join(format!("{name}.yaml"));
-            load_reference(&reference_file)?
+            load_definition(&reference_file)?
         };
         let installed = InstalledRelease {
             api_version: "release/v1".to_owned(),
@@ -79,6 +89,7 @@ impl Release {
         Ok(Self {
             reference,
             installed,
+            config: config.clone(),
             paths: ReleasePaths {
                 install_dir,
                 version_file,

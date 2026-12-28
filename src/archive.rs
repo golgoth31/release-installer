@@ -9,7 +9,7 @@ use flate2::read::GzDecoder;
 
 use crate::{Error, Result, fsutil};
 
-const BINARY_MODE: u32 = 0o600;
+const BINARY_MODE: u32 = 0o750;
 const ODC_HEADER_SIZE: u64 = 76;
 const ODC_MAGIC: &[u8; 6] = b"070707";
 const ODC_TRAILER: &[u8] = b"TRAILER!!!";
@@ -161,8 +161,14 @@ fn has_basename(path: &Path, binary_name: &str) -> bool {
 fn write_selected(selected: Option<PathBuf>, binary_name: &str, destination: &Path) -> Result<()> {
     let selected = selected
         .ok_or_else(|| Error::Archive(format!("file not found in archive: {binary_name}")))?;
-    let content = std::fs::read(selected)?;
-    fsutil::atomic_write(destination, &content, BINARY_MODE)
+    let parent = destination.parent().ok_or_else(|| {
+        Error::Archive(format!(
+            "extraction destination has no parent: {}",
+            destination.display()
+        ))
+    })?;
+    std::fs::create_dir_all(parent)?;
+    fsutil::copy_atomic(&selected, destination, BINARY_MODE)
 }
 
 fn decode_payload(payload: Vec<u8>) -> Result<Vec<u8>> {

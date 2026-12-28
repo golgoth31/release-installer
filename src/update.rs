@@ -5,6 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use clap::Parser;
 
@@ -18,6 +19,7 @@ use crate::{Error, Result, archive, network};
 
 const DEFINITIONS_ARCHIVE: &str = "ri-releases-definitions.tar.gz";
 const GITHUB_API_BASE: &str = "https://api.github.com";
+const EXECUTABLE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone)]
 pub struct UpdateOptions {
@@ -82,7 +84,7 @@ where
             force: options.force,
         };
         install(&mut release, &install_options, home).await?;
-        let binary = validate_installed_binary(&release, &latest, &options.path, home)?;
+        let binary = validate_installed_binary(&release, &latest, &options.path, home).await?;
         let filtered = reexec_args(args);
         reexec(&binary, &filtered)?;
         return Ok(());
@@ -94,20 +96,16 @@ where
 // Use the CLI's own Clap definition so short-option values keep their meaning.
 #[derive(Debug, PartialEq, Eq)]
 struct UpdateSemantics {
-    force: bool,
-    path: PathBuf,
     config: Option<PathBuf>,
     debug: bool,
 }
 
 fn update_semantics(args: &[OsString]) -> Option<UpdateSemantics> {
     let cli = Cli::try_parse_from(args).ok()?;
-    let Commands::Update(update) = cli.command else {
+    let Commands::Update(_) = cli.command else {
         return None;
     };
     Some(UpdateSemantics {
-        force: update.force,
-        path: update.path,
         config: cli.config,
         debug: cli.debug,
     })
@@ -120,9 +118,7 @@ fn remove_exact_force(args: &[OsString]) -> Vec<OsString> {
         .collect()
 }
 
-// Rebuild force-bearing clusters from parsed values rather than editing bytes:
-// in Clap, the remainder after -p is an attached path value, not more flags.
-fn canonical_update_args(args: &[OsString], semantics: &UpdateSemantics) -> Vec<OsString> {
+fn canonical_reexec_args(args: &[OsString], semantics: &UpdateSemantics) -> Vec<OsString> {
     let mut filtered = Vec::new();
     if let Some(arg0) = args.first() {
         filtered.push(arg0.clone());
@@ -134,31 +130,20 @@ fn canonical_update_args(args: &[OsString], semantics: &UpdateSemantics) -> Vec<
     if semantics.debug {
         filtered.push(OsString::from("--debug"));
     }
-    filtered.push(OsString::from("update"));
-    filtered.push(OsString::from("--path"));
-    filtered.push(semantics.path.as_os_str().to_os_string());
+    filtered.push(OsString::from("update-definitions"));
     filtered
 }
 
 pub fn reexec_args(args: &[OsString]) -> Vec<OsString> {
-    let Some(original) = update_semantics(args) else {
-        return remove_exact_force(args);
-    };
-    if !original.force {
-        return args.to_vec();
+    if let Some(original) = update_semantics(args) {
+        return canonical_reexec_args(args, &original);
     }
 
-    let exact_filtered = remove_exact_force(args);
-    if let Some(filtered) = update_semantics(&exact_filtered)
-        && !filtered.force
-        && filtered.path == original.path
-        && filtered.config == original.config
-        && filtered.debug == original.debug
-    {
-        return exact_filtered;
+    let filtered = remove_exact_force(args);
+    if let Some(original) = update_semantics(&filtered) {
+        return canonical_reexec_args(&filtered, &original);
     }
-
-    canonical_update_args(args, &original)
+    filtered
 }
 
 fn default_os() -> String {
@@ -192,7 +177,7 @@ fn validate_update_version(version: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_installed_binary(
+async fn validate_installed_binary(
     release: &Release,
     version: &str,
     install_path: &Path,
@@ -200,7 +185,7 @@ fn validate_installed_binary(
 ) -> Result<PathBuf> {
     validate_update_version(version)?;
     let link_base = expand_home(install_path, home)?;
-    let binary = versioned_binary_path(&link_base, "ri", version)?;
+    let binary = versioned_binary_path(&link_base, "ri", "", version)?;
     let metadata = std::fs::symlink_metadata(&binary)?;
     if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
         return Err(Error::InvalidInput(format!(
@@ -255,12 +240,29 @@ fn validate_installed_binary(
         ));
     }
 
-    validate_executable_version(&binary, version)?;
+    validate_executable_version(&binary, version).await?;
     Ok(binary)
 }
 
-fn validate_executable_version(binary: &Path, expected: &str) -> Result<()> {
-    let output = Command::new(binary).arg("version").output()?;
+async fn validate_executable_version(binary: &Path, expected: &str) -> Result<()> {
+    validate_executable_version_with_timeout(binary, expected, EXECUTABLE_CHECK_TIMEOUT).await
+}
+
+async fn validate_executable_version_with_timeout(
+    binary: &Path,
+    expected: &str,
+    timeout: Duration,
+) -> Result<()> {
+    let mut command = tokio::process::Command::new(binary);
+    command.arg("version").kill_on_drop(true);
+    let output = tokio::time::timeout(timeout, command.output())
+        .await
+        .map_err(|_| {
+            Error::InvalidInput(format!(
+                "installed update binary version check timed out after {} ms",
+                timeout.as_millis()
+            ))
+        })??;
     if !output.status.success() {
         return Err(Error::InvalidInput(format!(
             "installed update binary version check exited with {}",
@@ -308,17 +310,16 @@ fn expand_home(path: &Path, home: &Path) -> Result<PathBuf> {
 }
 
 fn reexec(binary: &Path, args: &[OsString]) -> Result<()> {
-    let filtered = reexec_args(args);
     let mut command = Command::new(binary);
-    if let Some(arg0) = filtered.first() {
+    if let Some(arg0) = args.first() {
         command.arg0(arg0);
     }
-    command.args(filtered.iter().skip(1));
+    command.args(args.iter().skip(1));
     let error = command.exec();
     Err(Error::Io(error))
 }
 
-async fn update_definitions(client: &reqwest::Client, config: &Config) -> Result<()> {
+pub(crate) async fn update_definitions(client: &reqwest::Client, config: &Config) -> Result<()> {
     let destination = &config.references.dir;
     let parent = destination
         .parent()
@@ -405,12 +406,19 @@ fn extract_definition_archive(archive_path: &Path, destination: &Path) -> Result
         ));
     }
 
+    let mut logical_names = HashSet::new();
     for name in names {
         let output = destination.join(&name);
         archive::extract_archive(archive_path, &name, &output)?;
         std::fs::set_permissions(&output, std::fs::Permissions::from_mode(0o644))?;
-        load_reference(&output)
+        let reference = load_reference(&output)
             .map_err(|error| Error::InvalidInput(format!("invalid definition {name}: {error}")))?;
+        crate::definitions::validate_definition_activation(
+            Path::new(&name),
+            &reference,
+            &mut logical_names,
+        )
+        .map_err(|error| Error::InvalidInput(format!("invalid definition {name}: {error}")))?;
     }
     Ok(())
 }
@@ -442,10 +450,26 @@ fn replace_definitions_with_rename<F>(
     staged: &Path,
     destination: &Path,
     transaction: &Path,
-    mut rename: F,
+    rename: F,
 ) -> Result<()>
 where
     F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    replace_definitions_with_io(staged, destination, transaction, rename, |path| {
+        std::fs::remove_dir_all(path)
+    })
+}
+
+fn replace_definitions_with_io<F, C>(
+    staged: &Path,
+    destination: &Path,
+    transaction: &Path,
+    mut rename: F,
+    mut cleanup: C,
+) -> Result<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+    C: FnMut(&Path) -> std::io::Result<()>,
 {
     let had_previous = existing_definitions_dir(destination)?;
     let backup = if had_previous {
@@ -460,7 +484,10 @@ where
     match rename(staged, destination) {
         Ok(()) => {
             if let Some(backup) = backup {
-                let _ = std::fs::remove_dir_all(backup);
+                cleanup(&backup).map_err(|source| Error::Cleanup {
+                    path: backup.clone(),
+                    source,
+                })?;
             }
             Ok(())
         }
@@ -511,8 +538,10 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{
-        UpdateOptions, replace_definitions_with_rename, update_with_reexec,
-        validate_installed_binary, validate_update_version,
+        UpdateOptions, extract_definition_archive, replace_definitions_with_io,
+        replace_definitions_with_rename, update_with_reexec,
+        validate_executable_version_with_timeout, validate_installed_binary,
+        validate_update_version,
     };
     use crate::build_info::BUILD;
     use crate::config::Config;
@@ -593,8 +622,8 @@ mod tests {
             }
         }
 
-        fn validate(&self, version: &str) -> Result<PathBuf> {
-            validate_installed_binary(&self.release, version, &self.bin, &self.home)
+        async fn validate(&self, version: &str) -> Result<PathBuf> {
+            validate_installed_binary(&self.release, version, &self.bin, &self.home).await
         }
     }
 
@@ -662,7 +691,7 @@ mod tests {
         let args = update_args(&temp.path().join("bin"));
 
         let result = update_with_reexec(
-            &reqwest::Client::new(),
+            &crate::network::client().unwrap(),
             &config,
             &UpdateOptions {
                 path: temp.path().join("bin"),
@@ -711,7 +740,7 @@ mod tests {
         let args = update_args(&temp.path().join("bin"));
 
         let result = update_with_reexec(
-            &reqwest::Client::new(),
+            &crate::network::client().unwrap(),
             &config,
             &UpdateOptions {
                 path: temp.path().join("bin"),
@@ -765,7 +794,7 @@ mod tests {
         let args = update_args(&temp.path().join("bin"));
 
         update_with_reexec(
-            &reqwest::Client::new(),
+            &crate::network::client().unwrap(),
             &config,
             &UpdateOptions {
                 path: temp.path().join("bin"),
@@ -802,7 +831,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn self_update_installs_and_reexecs_without_force_flags() {
+    async fn self_update_installs_and_reexecs_definitions_only() {
         let api_server = httpmock::MockServer::start_async().await;
         let artifact_server = httpmock::MockServer::start_async().await;
         let latest = if BUILD.version == "v9.9.9" {
@@ -863,7 +892,7 @@ mod tests {
         let captured_by_reexec = Arc::clone(&captured);
 
         update_with_reexec(
-            &reqwest::Client::new(),
+            &crate::network::client().unwrap(),
             &config,
             &UpdateOptions {
                 path: bin.clone(),
@@ -887,7 +916,8 @@ mod tests {
             assert_eq!(reexec_path, &expected_binary);
             assert!(!filtered.contains(&OsString::from("--force")));
             assert!(!filtered.contains(&OsString::from("-f")));
-            assert!(filtered.contains(&OsString::from("--path")));
+            assert!(!filtered.contains(&OsString::from("--path")));
+            assert_eq!(filtered.last(), Some(&OsString::from("update-definitions")));
         }
         assert_eq!(std::fs::read(&expected_binary).unwrap(), binary);
         let manifest = config
@@ -903,20 +933,58 @@ mod tests {
         checksum_mock.assert_async().await;
     }
 
-    #[test]
-    fn wrong_executable_version_is_rejected_before_reexec() {
+    #[tokio::test]
+    async fn executable_validation_interrupts_a_hung_binary_at_its_deadline() {
+        let temp = tempfile::tempdir().unwrap();
+        let binary = temp.path().join("hung-ri");
+        std::fs::write(&binary, b"#!/bin/sh\nsleep 10\n").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = std::time::Instant::now();
+
+        let error = validate_executable_version_with_timeout(
+            &binary,
+            "v9.9.9",
+            std::time::Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn wrong_executable_version_is_rejected_before_reexec() {
         let fixture = InstalledBinaryFixture::new("v9.9.9", &version_script("v0.0.1"), 0o755);
 
-        let error = fixture.validate("v9.9.9").unwrap_err();
+        let error = fixture.validate("v9.9.9").await.unwrap_err();
 
         assert!(error.to_string().contains("version"), "{error}");
     }
 
-    #[test]
-    fn non_executable_installed_binary_is_rejected_before_reexec() {
+    #[tokio::test]
+    async fn non_executable_installed_binary_is_rejected_before_reexec() {
         let fixture = InstalledBinaryFixture::new("v9.9.9", &version_script("v9.9.9"), 0o644);
 
-        assert!(fixture.validate("v9.9.9").is_err());
+        assert!(fixture.validate("v9.9.9").await.is_err());
+    }
+
+    #[test]
+    fn update_definition_activation_rejects_filename_metadata_mismatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("definitions.tar.gz");
+        let destination = temp.path().join("staged");
+        std::fs::create_dir(&destination).unwrap();
+        let hugo = reference_yaml("hugo");
+        std::fs::write(
+            &archive,
+            definitions_archive(&[("foo.yaml", hugo.as_bytes())]),
+        )
+        .unwrap();
+
+        let error = extract_definition_archive(&archive, &destination).unwrap_err();
+
+        assert!(error.to_string().contains("foo.yaml"), "{error}");
     }
 
     #[test]
@@ -952,6 +1020,48 @@ mod tests {
             b"new definitions"
         );
         assert!(!temp.path().join("transaction.previous").exists());
+    }
+
+    #[test]
+    fn cleanup_failure_after_activation_is_checked_without_rollback() {
+        let temp = tempfile::tempdir().unwrap();
+        let transaction = tempfile::Builder::new()
+            .prefix(".ri-update-test-")
+            .tempdir_in(temp.path())
+            .unwrap();
+        let staged = transaction.path().join("staged");
+        let destination = temp.path().join("references");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(destination.join("previous.yaml"), b"previous definitions").unwrap();
+        std::fs::write(staged.join("hugo.yaml"), b"new definitions").unwrap();
+        let mut backup_name = transaction.path().file_name().unwrap().to_os_string();
+        backup_name.push(".previous");
+        let backup = transaction.path().with_file_name(backup_name);
+
+        let error = replace_definitions_with_io(
+            &staged,
+            &destination,
+            transaction.path(),
+            |from, to| std::fs::rename(from, to),
+            |_| Err(std::io::Error::other("injected update cleanup failure")),
+        )
+        .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("injected update cleanup failure")
+        );
+        assert!(error.to_string().contains(&backup.display().to_string()));
+        assert_eq!(
+            std::fs::read(destination.join("hugo.yaml")).unwrap(),
+            b"new definitions"
+        );
+        assert_eq!(
+            std::fs::read(backup.join("previous.yaml")).unwrap(),
+            b"previous definitions"
+        );
     }
 
     #[test]
@@ -997,6 +1107,24 @@ mod tests {
         assert!(message.contains("injected activation failure"));
         assert!(message.contains("injected rollback failure"));
         assert!(message.contains(&backup.display().to_string()));
+    }
+
+    #[tokio::test]
+    async fn executable_validation_ignores_broken_default_config_with_valid_custom_config() {
+        let fixture = InstalledBinaryFixture::new("v9.9.9", &version_script("v9.9.9"), 0o755);
+        let state = fixture.home.join(".release-installer");
+        std::fs::create_dir_all(&state).unwrap();
+        let default = state.join("release-installer.yaml");
+        std::fs::write(&default, b"default: [broken").unwrap();
+        let custom = fixture._temp.path().join("custom.yaml");
+        let custom_contents = b"repo: https://example.test/custom\n";
+        std::fs::write(&custom, custom_contents).unwrap();
+
+        let result = fixture.validate("v9.9.9").await;
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(std::fs::read(default).unwrap(), b"default: [broken");
+        assert_eq!(std::fs::read(custom).unwrap(), custom_contents);
     }
 
     #[test]

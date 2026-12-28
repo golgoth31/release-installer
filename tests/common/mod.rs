@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use assert_cmd::Command;
 use flate2::Compression;
 use flate2::write::GzEncoder;
+use ri::config::Config;
 
 pub struct CliFixture {
     _temp: tempfile::TempDir,
@@ -16,7 +17,7 @@ impl CliFixture {
     pub fn new(references_repo: &str) -> Self {
         let temp = tempfile::tempdir().expect("failed to create CLI fixture");
         let home = temp.path().join("home");
-        let state = temp.path().join("state");
+        let state = Config::state_dir(&home);
         let references_dir = state.join("references");
         let releases_dir = state.join("releases");
         let config_path = temp.path().join("config.yaml");

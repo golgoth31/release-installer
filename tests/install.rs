@@ -524,6 +524,7 @@ async fn existing_canonical_binary_at_the_exact_planned_path_is_managed() {
     symlink(&target, &link).unwrap();
     let mut options = fixture.options();
     options.default = true;
+    options.force = true;
 
     install(&mut release, &options, &fixture.home)
         .await
@@ -700,6 +701,8 @@ async fn install_cli_uses_documented_linux_amd64_and_api_version_defaults() {
         .arg(fixture.home.join("bin"))
         .assert()
         .success()
+        .stdout(predicate::str::contains("»   Default: false\n"))
+        .stdout(predicate::str::contains("» Creating symlink:"))
         .stdout(predicate::str::contains("✓ Release installed\n"))
         .stderr("");
 
@@ -784,6 +787,251 @@ fn failed_copy_preserves_the_existing_destination() {
 
     assert!(ri::fsutil::copy_atomic(&source, &destination, 0o600).is_err());
     assert_eq!(std::fs::read(&destination).unwrap(), b"known-good-binary");
+}
+
+#[tokio::test]
+async fn nested_non_empty_link_install_uses_the_effective_link_layout() {
+    let server = httpmock::MockServer::start_async().await;
+    mock_asset(&server, 200, b"nested-link-binary").await;
+    let fixture = Fixture::new(&server.base_url());
+    fixture.update_reference(|reference| reference.spec.file.link = "nested/hugo-link".to_owned());
+    let mut release = fixture.release();
+    let mut options = fixture.options();
+    options.default = true;
+
+    install(&mut release, &options, &fixture.home)
+        .await
+        .unwrap();
+
+    let binary = fixture
+        .home
+        .join("bin/nested")
+        .join(format!("hugo-link_{VERSION}"));
+    assert_eq!(std::fs::read(&binary).unwrap(), b"nested-link-binary");
+    assert_eq!(
+        std::fs::read_link(fixture.home.join("bin/nested/hugo-link")).unwrap(),
+        binary
+    );
+    assert!(
+        !fixture
+            .home
+            .join("bin")
+            .join(format!("hugo_{VERSION}"))
+            .exists()
+    );
+}
+
+#[tokio::test]
+async fn go_nested_link_installation_can_be_upgraded_and_purged() {
+    let server = httpmock::MockServer::start_async().await;
+    mock_asset(&server, 200, b"new-nested-binary").await;
+    let fixture = Fixture::new(&server.base_url());
+    fixture.update_reference(|reference| reference.spec.file.link = "nested/hugo-link".to_owned());
+    let old_version = "v0.9.0";
+    let old_release = Release::new(&fixture.config, "hugo", old_version).unwrap();
+    let nested = fixture.home.join("bin/nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir_all(&old_release.paths.install_dir).unwrap();
+    let old_binary = nested.join(format!("hugo-link_{old_version}"));
+    std::fs::write(&old_binary, b"old-go-binary").unwrap();
+    let mut old_installed = old_release.installed.clone();
+    old_installed.spec.os = "linux".to_owned();
+    old_installed.spec.arch = "amd64".to_owned();
+    old_installed.spec.path = fixture.home.join("bin").to_string_lossy().into_owned();
+    old_installed.spec.binary = "hugo".to_owned();
+    old_installed.spec.default = true;
+    std::fs::write(
+        &old_release.paths.version_file,
+        serde_yaml::to_string(&old_installed).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(&old_release.paths.default_file, old_version).unwrap();
+    std::os::unix::fs::symlink(&old_binary, nested.join("hugo-link")).unwrap();
+    let mut release = fixture.release();
+    let mut options = fixture.options();
+    options.default = true;
+
+    install(&mut release, &options, &fixture.home)
+        .await
+        .unwrap();
+
+    let new_binary = nested.join(format!("hugo-link_{VERSION}"));
+    assert_eq!(std::fs::read(&new_binary).unwrap(), b"new-nested-binary");
+    assert_eq!(
+        std::fs::read_link(nested.join("hugo-link")).unwrap(),
+        new_binary
+    );
+
+    ri::remove::remove(&old_release, false).unwrap();
+    assert!(!old_binary.exists());
+    assert!(!old_release.paths.version_file.exists());
+    assert!(new_binary.is_file());
+
+    ri::remove::remove(&release, true).unwrap();
+    assert!(!new_binary.exists());
+    assert!(!release.paths.version_file.exists());
+    assert!(!release.paths.default_file.exists());
+    assert!(std::fs::symlink_metadata(nested.join("hugo-link")).is_err());
+}
+
+#[tokio::test]
+async fn no_force_rejects_a_binary_without_its_manifest() {
+    let server = httpmock::MockServer::start_async().await;
+    mock_asset(&server, 200, b"must-not-replace").await;
+    let fixture = Fixture::new(&server.base_url());
+    let mut release = fixture.release();
+    let binary = fixture.versioned_binary(&release);
+    std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    std::fs::write(&binary, b"partial-binary").unwrap();
+
+    let error = install(&mut release, &fixture.options(), &fixture.home)
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("--force"), "{error}");
+    assert_eq!(std::fs::read(binary).unwrap(), b"partial-binary");
+    assert!(!release.paths.version_file.exists());
+}
+
+#[tokio::test]
+async fn no_force_rejects_a_manifest_without_its_binary() {
+    let server = httpmock::MockServer::start_async().await;
+    mock_asset(&server, 200, b"must-not-install").await;
+    let fixture = Fixture::new(&server.base_url());
+    let mut release = fixture.release();
+    let manifest = fixture.manifest_bytes(&release);
+    std::fs::create_dir_all(&release.paths.install_dir).unwrap();
+    std::fs::write(&release.paths.version_file, &manifest).unwrap();
+
+    let error = install(&mut release, &fixture.options(), &fixture.home)
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("--force"), "{error}");
+    assert_eq!(
+        std::fs::read(&release.paths.version_file).unwrap(),
+        manifest
+    );
+    assert!(!fixture.versioned_binary(&release).exists());
+}
+
+#[tokio::test]
+async fn no_force_rejects_a_mismatched_manifest_instead_of_reusing_it() {
+    let fixture = Fixture::new("http://127.0.0.1:9");
+    let mut release = fixture.release();
+    let mut installed = release.installed.clone();
+    installed.spec.os = "linux".to_owned();
+    installed.spec.arch = "amd64".to_owned();
+    installed.spec.path = fixture.home.join("bin").to_string_lossy().into_owned();
+    installed.spec.binary = "hugo".to_owned();
+    installed.spec.path = fixture
+        .home
+        .join("different-bin")
+        .to_string_lossy()
+        .into_owned();
+    let manifest = serde_yaml::to_string(&installed).unwrap().into_bytes();
+    fixture.write_existing(&release, b"known-good-binary", &manifest);
+
+    let error = install(&mut release, &fixture.options(), &fixture.home)
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("does not match"), "{error}");
+    assert_eq!(
+        std::fs::read(fixture.versioned_binary(&release)).unwrap(),
+        b"known-good-binary"
+    );
+    assert_eq!(
+        std::fs::read(&release.paths.version_file).unwrap(),
+        manifest
+    );
+}
+
+#[tokio::test]
+async fn no_force_rejects_a_symlinked_binary_even_when_its_target_is_a_file() {
+    let fixture = Fixture::new("http://127.0.0.1:9");
+    let mut release = fixture.release();
+    let manifest = fixture.manifest_bytes(&release);
+    let binary = fixture.versioned_binary(&release);
+    std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&release.paths.install_dir).unwrap();
+    let target = fixture.home.join("symlink-target");
+    std::fs::write(&target, b"target-binary").unwrap();
+    symlink(&target, &binary).unwrap();
+    std::fs::write(&release.paths.version_file, &manifest).unwrap();
+
+    let error = install(&mut release, &fixture.options(), &fixture.home)
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("regular file"), "{error}");
+    assert_eq!(std::fs::read_link(binary).unwrap(), target);
+    assert_eq!(
+        std::fs::read(&release.paths.version_file).unwrap(),
+        manifest
+    );
+}
+
+#[tokio::test]
+async fn first_install_without_a_default_flag_activates_the_implicit_default() {
+    let server = httpmock::MockServer::start_async().await;
+    mock_asset(&server, 200, b"implicit-default-binary").await;
+    let fixture = Fixture::new(&server.base_url());
+    let mut release = fixture.release();
+
+    install(&mut release, &fixture.options(), &fixture.home)
+        .await
+        .unwrap();
+
+    let binary = fixture.versioned_binary(&release);
+    assert!(
+        load_installed(&release.paths.version_file)
+            .unwrap()
+            .spec
+            .default
+    );
+    assert_eq!(
+        std::fs::read_to_string(&release.paths.default_file).unwrap(),
+        VERSION
+    );
+    assert_eq!(
+        std::fs::read_link(fixture.home.join("bin/hugo")).unwrap(),
+        binary
+    );
+}
+
+#[tokio::test]
+async fn reused_default_install_without_flag_does_not_claim_link_activation() {
+    let server = httpmock::MockServer::start_async().await;
+    mock_asset(&server, 200, b"reused-binary").await;
+    let fixture = Fixture::new(&server.base_url());
+    let mut release = fixture.release();
+    let mut options = fixture.options();
+    options.default = true;
+    install(&mut release, &options, &fixture.home)
+        .await
+        .unwrap();
+
+    fixture
+        .command()
+        .args([
+            "install",
+            "hugo",
+            "--version",
+            VERSION,
+            "--os",
+            "linux",
+            "--arch",
+            "amd64",
+            "--path",
+        ])
+        .arg(fixture.home.join("bin"))
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "This version is already installed",
+        ))
+        .stdout(predicate::str::contains("Creating symlink").not());
 }
 
 fn assert_no_transaction_artifacts(install_dir: &Path) {

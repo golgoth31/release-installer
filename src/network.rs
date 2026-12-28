@@ -1,7 +1,22 @@
 use std::io::Write;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::{Error, Result};
+
+const TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub fn client() -> Result<reqwest::Client> {
+    client_with_timeouts(TOTAL_TIMEOUT, CONNECT_TIMEOUT)
+}
+
+pub fn client_with_timeouts(total: Duration, connect: Duration) -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .timeout(total)
+        .connect_timeout(connect)
+        .build()?)
+}
 
 pub async fn download(client: &reqwest::Client, url: &str, destination: &Path) -> Result<()> {
     let parent = destination

@@ -1,5 +1,6 @@
 mod common;
 
+use std::os::unix::fs::PermissionsExt;
 use std::{path::Path, process::Command as ProcessCommand};
 
 use assert_cmd::Command;
@@ -8,8 +9,10 @@ use predicates::prelude::*;
 
 #[test]
 fn version_command_is_available() {
+    let home = tempfile::tempdir().unwrap();
     let mut command = Command::cargo_bin("ri").unwrap();
     command
+        .env("HOME", home.path())
         .arg("version")
         .assert()
         .success()
@@ -25,8 +28,59 @@ fn version_command_reports_current_build_metadata() {
     let built_by = std::env::var("RI_BUILT_BY").unwrap_or_else(|_| "cargo".to_owned());
     let expected = metadata_output(&version, &date, &built_by);
 
+    let home = tempfile::tempdir().unwrap();
     let mut command = Command::cargo_bin("ri").unwrap();
-    command.arg("version").assert().success().stdout(expected);
+    command
+        .env("HOME", home.path())
+        .arg("version")
+        .assert()
+        .success()
+        .stdout(expected);
+}
+
+#[test]
+fn version_ignores_broken_explicit_and_default_configuration() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let state = ri::config::Config::state_dir(&home);
+    std::fs::create_dir_all(&state).unwrap();
+    let default = state.join("release-installer.yaml");
+    let explicit = temp.path().join("broken.yaml");
+    std::fs::write(&default, b"default: [broken").unwrap();
+    std::fs::write(&explicit, b"explicit: [broken").unwrap();
+
+    Command::cargo_bin("ri")
+        .unwrap()
+        .env("HOME", &home)
+        .arg("--config")
+        .arg(&explicit)
+        .arg("version")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Version:"));
+
+    assert_eq!(std::fs::read(default).unwrap(), b"default: [broken");
+    assert_eq!(std::fs::read(explicit).unwrap(), b"explicit: [broken");
+}
+
+#[test]
+fn version_does_not_rewrite_an_existing_default_configuration() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let state = ri::config::Config::state_dir(&home);
+    std::fs::create_dir_all(&state).unwrap();
+    let default = state.join("release-installer.yaml");
+    let original = b"# preserve this comment\nrepo: https://example.test/custom\n";
+    std::fs::write(&default, original).unwrap();
+
+    Command::cargo_bin("ri")
+        .unwrap()
+        .env("HOME", &home)
+        .arg("version")
+        .assert()
+        .success();
+
+    assert_eq!(std::fs::read(default).unwrap(), original);
 }
 
 #[test]
@@ -168,7 +222,7 @@ async fn github_versions_at_reads_tags_and_honors_the_limit() {
         .await;
 
     let versions = ri::network::github_versions_at(
-        &reqwest::Client::new(),
+        &ri::network::client().unwrap(),
         &server.base_url(),
         "owner",
         "repo",
@@ -192,7 +246,7 @@ async fn empty_github_release_list_is_not_a_panic() {
         })
         .await;
 
-    let client = reqwest::Client::new();
+    let client = ri::network::client().unwrap();
     let versions = ri::network::github_versions_at(&client, &server.base_url(), "owner", "repo", 5)
         .await
         .unwrap();
@@ -214,7 +268,7 @@ async fn download_streams_the_response_to_the_destination() {
     let destination = temp.path().join("nested/definitions.tar.gz");
 
     ri::network::download(
-        &reqwest::Client::new(),
+        &ri::network::client().unwrap(),
         &format!("{}/definitions.tar.gz", server.base_url()),
         &destination,
     )
@@ -241,7 +295,7 @@ async fn download_http_errors_preserve_the_previous_file() {
     std::fs::write(&destination, b"previous contents").unwrap();
 
     let result = ri::network::download(
-        &reqwest::Client::new(),
+        &ri::network::client().unwrap(),
         &format!("{}/missing", server.base_url()),
         &destination,
     )
@@ -249,6 +303,45 @@ async fn download_http_errors_preserve_the_previous_file() {
 
     assert!(matches!(result, Err(ri::Error::Http(_))));
     assert_eq!(std::fs::read(destination).unwrap(), b"previous contents");
+}
+
+#[tokio::test]
+async fn download_total_timeout_interrupts_a_trickling_response_body() {
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0_u8; 2048];
+        let _ = stream.read(&mut request).unwrap();
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nx")
+            .unwrap();
+        stream.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = stream.write_all(b"456789012");
+    });
+    let client =
+        ri::network::client_with_timeouts(Duration::from_millis(100), Duration::from_millis(50))
+            .unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let destination = temp.path().join("download");
+    std::fs::write(&destination, b"previous").unwrap();
+    let started = Instant::now();
+
+    let result = ri::network::download(
+        &client,
+        &format!("http://{address}/trickling"),
+        &destination,
+    )
+    .await;
+
+    assert!(result.is_err(), "trickling response unexpectedly succeeded");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(std::fs::read(destination).unwrap(), b"previous");
+    server.join().unwrap();
 }
 
 #[test]
@@ -305,11 +398,23 @@ async fn init_downloads_and_extracts_a_local_definitions_archive() {
         .await;
     let fixture = CliFixture::new(&server.base_url());
 
-    fixture.command().arg("init").assert().success().stderr("");
+    fixture
+        .command()
+        .arg("init")
+        .assert()
+        .success()
+        .stdout(
+            "Initializing release-installer\n  Create Directory\n✓ Done\n  Downloading references\n",
+        )
+        .stderr("");
 
     assert!(fixture.releases_dir.is_dir());
     let installed = fixture.references_dir.join("hugo.yaml");
     assert!(installed.is_file());
+    assert_eq!(
+        std::fs::metadata(&installed).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
     assert_eq!(
         ri::definitions::load_reference(&installed)
             .unwrap()
@@ -347,6 +452,92 @@ async fn init_validation_failure_preserves_previous_definitions() {
 
     assert_eq!(std::fs::read(previous_path).unwrap(), previous);
     assert!(!fixture.references_dir.join("broken.yaml").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn init_rejects_filename_metadata_mismatch_and_preserves_previous_definitions() {
+    let server = httpmock::MockServer::start_async().await;
+    let mismatched = reference_yaml("bar", "owner", "bar", "https://example.test/bar");
+    let archive = definitions_archive(&[("foo.yaml", mismatched.as_bytes())]);
+    server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/releases/download/latest/ri-releases-definitions.tar.gz");
+            then.status(200).body(archive);
+        })
+        .await;
+    let fixture = CliFixture::new(&server.base_url());
+    fixture.write_reference("hugo", "gohugoio", "hugo", "https://example.test/old");
+    let previous_path = fixture.references_dir.join("hugo.yaml");
+    let previous = std::fs::read(&previous_path).unwrap();
+
+    fixture
+        .command()
+        .arg("init")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("foo.yaml"));
+
+    assert_eq!(std::fs::read(previous_path).unwrap(), previous);
+    assert!(!fixture.references_dir.join("foo.yaml").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn init_rejects_duplicate_logical_definition_names() {
+    let server = httpmock::MockServer::start_async().await;
+    let first = reference_yaml("bar", "owner", "bar", "https://example.test/first");
+    let second = reference_yaml("bar", "owner", "bar", "https://example.test/second");
+    let archive = definitions_archive(&[
+        ("foo.yaml", first.as_bytes()),
+        ("bar.yaml", second.as_bytes()),
+    ]);
+    server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path("/releases/download/latest/ri-releases-definitions.tar.gz");
+            then.status(200).body(archive);
+        })
+        .await;
+    let fixture = CliFixture::new(&server.base_url());
+    fixture.write_reference("hugo", "gohugoio", "hugo", "https://example.test/old");
+    let previous_path = fixture.references_dir.join("hugo.yaml");
+    let previous = std::fs::read(&previous_path).unwrap();
+
+    fixture.command().arg("init").assert().failure();
+
+    assert_eq!(std::fs::read(previous_path).unwrap(), previous);
+    assert!(!fixture.references_dir.join("foo.yaml").exists());
+    assert!(!fixture.references_dir.join("bar.yaml").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn init_rejects_an_outside_state_root_before_creating_directories() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let outside = temp.path().join("outside");
+    std::fs::create_dir(&home).unwrap();
+    let config = temp.path().join("config.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "homedir: {:?}\nreferences:\n  dir: references\n  repo: http://127.0.0.1:9\nreleases:\n  dir: releases\n",
+            outside.to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    Command::cargo_bin("ri")
+        .unwrap()
+        .env("HOME", &home)
+        .arg("--config")
+        .arg(&config)
+        .arg("init")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("homedir"));
+
+    assert!(!outside.exists());
+    assert!(!ri::config::Config::state_dir(&home).exists());
 }
 
 #[test]

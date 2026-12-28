@@ -2,7 +2,6 @@ use std::ffi::OsStr;
 use std::io::Read;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
@@ -29,6 +28,7 @@ pub(crate) struct InstallReport {
     pub(crate) os: String,
     pub(crate) arch: String,
     pub(crate) default: bool,
+    pub(crate) default_requested: bool,
     pub(crate) path: PathBuf,
     pub(crate) archive_url: String,
     pub(crate) checksum_url: Option<String>,
@@ -38,13 +38,19 @@ pub(crate) struct InstallReport {
 }
 
 impl InstallReport {
-    fn new(plan: &InstallPlan, installed: &InstalledRelease, reused: bool) -> Self {
+    fn new(
+        plan: &InstallPlan,
+        installed: &InstalledRelease,
+        reused: bool,
+        default_activated: bool,
+    ) -> Self {
         Self {
             release_name: installed.metadata.name.clone(),
             version: installed.spec.version.clone(),
             os: installed.spec.os.clone(),
             arch: installed.spec.arch.clone(),
-            default: installed.spec.default,
+            default: default_activated,
+            default_requested: plan.default_requested,
             path: PathBuf::from(&installed.spec.path),
             archive_url: plan.asset_url.clone(),
             checksum_url: plan.checksum_url.clone(),
@@ -67,33 +73,40 @@ pub(crate) async fn install_with_report(
     home: &Path,
 ) -> Result<InstallReport> {
     let plan = InstallPlan::new(release, options, home)?;
-    if options.default {
+    let existing = preflight_existing(&plan, options.force)?;
+    let default_activated = if existing.is_some() {
+        options.default
+    } else {
+        plan.installed.spec.default
+    };
+    if default_activated {
         validate_default_destination(&plan, home)?;
     }
 
-    if !options.force && plan.binary_destination.is_file() && plan.manifest_destination.is_file() {
-        release.installed = reuse_existing(&plan, options.default, home)?;
-        return Ok(InstallReport::new(&plan, &release.installed, true));
+    if let Some(installed) = existing {
+        release.installed = reuse_existing(&plan, installed, default_activated, home)?;
+        return Ok(InstallReport::new(
+            &plan,
+            &release.installed,
+            true,
+            default_activated,
+        ));
     }
 
-    create_install_dir(&plan.install_dir)?;
     std::fs::create_dir_all(&plan.link_base)?;
     ensure_directory(&plan.link_base)?;
-    create_relative_parent(&plan.install_dir, &plan.manifest_destination)?;
     create_relative_parent(&plan.link_base, &plan.binary_destination)?;
-    if options.default {
+    if default_activated {
         create_link_parent(&plan)?;
     }
 
     let staging = tempfile::Builder::new()
         .prefix(".ri-install-")
-        .tempdir_in(&plan.install_dir)?;
+        .tempdir_in(&plan.link_base)?;
     let binary_staging = tempfile::Builder::new()
         .prefix(".ri-install-binary-")
         .tempdir_in(&plan.link_base)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(300))
-        .build()?;
+    let client = network::client()?;
 
     let asset = staging.path().join("asset").join(&plan.asset_relative);
     network::download(&client, &plan.asset_url, &asset).await?;
@@ -120,9 +133,11 @@ pub(crate) async fn install_with_report(
     copy_atomic_within(&plan.link_base, &extracted, staged_candidate, BINARY_MODE)?;
 
     let staged_manifest = staging.path().join("swap").join(&plan.manifest_relative);
-    create_relative_parent(&plan.install_dir, &staged_manifest)?;
+    create_relative_parent(&plan.link_base, &staged_manifest)?;
     atomic_write(&staged_manifest, &plan.manifest_bytes, MANIFEST_MODE)?;
 
+    create_install_dir(&plan.install_dir)?;
+    create_relative_parent(&plan.install_dir, &plan.manifest_destination)?;
     ensure_rename_destination(&plan.link_base, &plan.binary_destination)?;
     ensure_rename_destination(&plan.install_dir, &plan.manifest_destination)?;
     let pending = PendingSwap::activate(
@@ -134,31 +149,87 @@ pub(crate) async fn install_with_report(
         &plan.manifest_destination,
     )?;
 
-    if options.default
-        && let Err(error) = activate_default(&plan, home)
-    {
-        return Err(pending.fail_and_rollback(error));
-    }
+    let link_backup = if default_activated {
+        match activate_default(&plan, home) {
+            Ok(backup) => Some(backup),
+            Err(error) => return Err(pending.fail_and_rollback(error)),
+        }
+    } else {
+        None
+    };
 
-    let report = InstallReport::new(&plan, &plan.installed, false);
-    pending.commit();
+    let report = InstallReport::new(&plan, &plan.installed, false, default_activated);
+    commit_install(pending, link_backup)?;
     release.installed = plan.installed;
     Ok(report)
 }
 
+fn preflight_existing(plan: &InstallPlan, force: bool) -> Result<Option<InstalledRelease>> {
+    let binary = existing_metadata(&plan.binary_destination)?;
+    let manifest = existing_metadata(&plan.manifest_destination)?;
+    if force || (binary.is_none() && manifest.is_none()) {
+        return Ok(None);
+    }
+
+    let (Some(binary), Some(manifest)) = (binary, manifest) else {
+        return Err(Error::InvalidInput(format!(
+            "incomplete existing installation at {} and {}; use --force to replace partial state",
+            plan.binary_destination.display(),
+            plan.manifest_destination.display()
+        )));
+    };
+    if !binary.file_type().is_file() || !manifest.file_type().is_file() {
+        return Err(Error::InvalidInput(format!(
+            "existing binary and manifest must both be regular files, not symlinks: {} and {}; use --force to replace them",
+            plan.binary_destination.display(),
+            plan.manifest_destination.display()
+        )));
+    }
+
+    let installed = crate::definitions::load_installed(&plan.manifest_destination)?;
+    validate_reuse_manifest(plan, &installed)?;
+    Ok(Some(installed))
+}
+
+fn existing_metadata(path: &Path) -> Result<Option<std::fs::Metadata>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(Error::Io(error)),
+    }
+}
+
+fn validate_reuse_manifest(plan: &InstallPlan, installed: &InstalledRelease) -> Result<()> {
+    let expected = &plan.installed;
+    let matches = installed.metadata.name == expected.metadata.name
+        && installed.spec.version == expected.spec.version
+        && installed.spec.os == expected.spec.os
+        && installed.spec.arch == expected.spec.arch
+        && installed.spec.path == expected.spec.path
+        && installed.spec.binary == expected.spec.binary;
+    if !matches {
+        return Err(Error::InvalidInput(format!(
+            "existing manifest does not match the requested release, version, platform, binary, or path: {}; use --force to replace it",
+            plan.manifest_destination.display()
+        )));
+    }
+    Ok(())
+}
+
 fn reuse_existing(
     plan: &InstallPlan,
+    mut installed: InstalledRelease,
     default_requested: bool,
     home: &Path,
 ) -> Result<InstalledRelease> {
-    let mut installed = crate::definitions::load_installed(&plan.manifest_destination)?;
     if !default_requested {
         return Ok(installed);
     }
 
     if installed.spec.default {
         create_link_parent(plan)?;
-        activate_default(plan, home)?;
+        let backup = activate_default(plan, home)?;
+        backup.cleanup()?;
         return Ok(installed);
     }
 
@@ -178,14 +249,36 @@ fn reuse_existing(
         &staged_manifest,
         &plan.manifest_destination,
     )?;
-    if let Err(error) = activate_default(plan, home) {
-        return Err(pending.fail_and_rollback(error));
-    }
-    pending.commit();
+    let backup = match activate_default(plan, home) {
+        Ok(backup) => backup,
+        Err(error) => return Err(pending.fail_and_rollback(error)),
+    };
+    commit_install(pending, Some(backup))?;
     Ok(installed)
 }
 
+fn commit_install(pending: PendingSwap, link_backup: Option<LinkBackup>) -> Result<()> {
+    let pending_result = pending.commit();
+    let link_result = match link_backup {
+        Some(backup) => backup.cleanup(),
+        None => Ok(()),
+    };
+    combine_cleanup_results(pending_result, link_result)
+}
+
+fn combine_cleanup_results(first: Result<()>, second: Result<()>) -> Result<()> {
+    match (first, second) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+        (Err(first), Err(second)) => Err(Error::InvalidInput(format!(
+            "multiple backup cleanup failures after commit: {first}; {second}"
+        ))),
+    }
+}
+
 struct InstallPlan {
+    config: crate::config::Config,
+    default_requested: bool,
     installed: InstalledRelease,
     manifest_bytes: Vec<u8>,
     install_dir: PathBuf,
@@ -218,7 +311,12 @@ impl InstallPlan {
         let link_base = expand_home(&options.path, home)?;
         validate_absolute(&link_base)?;
         installed.spec.path = link_base.to_string_lossy().into_owned();
-        installed.spec.default = options.default;
+        let default_missing = match std::fs::symlink_metadata(&release.paths.default_file) {
+            Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => return Err(Error::Io(error)),
+        };
+        installed.spec.default = options.default || default_missing;
         installed.spec.binary = release.reference.spec.file.binary.clone();
 
         let asset_base = template::render(&release.reference.spec.file.url, &installed.spec)?;
@@ -266,7 +364,7 @@ impl InstallPlan {
         installed.validate()?;
 
         let version = installed.spec.version.clone();
-        let binary_destination = versioned_binary_path(&link_base, &binary_name, &version)?;
+        let binary_destination = versioned_binary_path(&link_base, &binary_name, &link, &version)?;
         let binary_relative = binary_destination
             .strip_prefix(&link_base)
             .map_err(|_| Error::InvalidInput("binary escapes destination".to_owned()))?
@@ -292,6 +390,8 @@ impl InstallPlan {
             crate::go_yaml::to_string(&installed, crate::go_yaml::Style::V2)?.into_bytes();
 
         Ok(Self {
+            config: release.config.clone(),
+            default_requested: options.default,
             installed,
             manifest_bytes,
             install_dir: release.paths.install_dir.clone(),
@@ -615,10 +715,22 @@ fn link_is_managed(plan: &InstallPlan, home: &Path, link: &Path, target: &Path) 
             let Ok(installed) = crate::definitions::load_installed(entry.path()) else {
                 continue;
             };
-            let binary = installed.spec.binary;
+            let binary = installed.spec.binary.clone();
+            let Ok(release) = Release::new(
+                &plan.config,
+                &installed.metadata.name,
+                &installed.spec.version,
+            ) else {
+                continue;
+            };
+            let Ok(link) =
+                crate::template::render(&release.reference.spec.file.link, &installed.spec)
+            else {
+                continue;
+            };
             if let Ok(base) = expand_home(Path::new(&installed.spec.path), home)
                 && let Ok(candidate) =
-                    versioned_binary_path(&base, &binary, &installed.spec.version)
+                    versioned_binary_path(&base, &binary, &link, &installed.spec.version)
                 && resolved == absolute_normal(&candidate)?
             {
                 return Ok(true);
@@ -657,10 +769,10 @@ fn canonical_binary_at_versioned_path(plan: &InstallPlan, resolved: &Path) -> Re
     let Some(parent) = plan.binary_destination.parent() else {
         return Ok(false);
     };
-    let Some(binary_name) = Path::new(&plan.binary_name)
-        .file_name()
-        .and_then(OsStr::to_str)
-    else {
+    let Ok(effective_link) = plan.link_destination.strip_prefix(&plan.link_base) else {
+        return Ok(false);
+    };
+    let Some(binary_name) = effective_link.file_name().and_then(OsStr::to_str) else {
         return Ok(false);
     };
     let Some(name) = resolved.file_name().and_then(OsStr::to_str) else {
@@ -696,7 +808,7 @@ fn canonical_binary_at_versioned_path(plan: &InstallPlan, resolved: &Path) -> Re
     Ok(canonical_target == expected && canonical_target.is_file())
 }
 
-fn activate_default(plan: &InstallPlan, home: &Path) -> Result<()> {
+fn activate_default(plan: &InstallPlan, home: &Path) -> Result<LinkBackup> {
     #[cfg(test)]
     if let Some(faults) = default_faults() {
         return activate_default_with_io(
@@ -752,7 +864,7 @@ fn activate_default_with_io<W, R>(
     home: &Path,
     mut write_default: W,
     mut restore_link: R,
-) -> Result<()>
+) -> Result<LinkBackup>
 where
     W: FnMut(&Path, &[u8], u32) -> Result<()>,
     R: FnMut(&LinkBackup, &Path) -> Result<()>,
@@ -775,8 +887,7 @@ where
             &mut restore_link,
         ));
     }
-    backup.cleanup();
-    Ok(())
+    Ok(backup)
 }
 
 fn finish_link_activation<R>(
@@ -789,10 +900,12 @@ where
     R: FnMut(&LinkBackup, &Path) -> Result<()>,
 {
     match restore_link(backup, link) {
-        Ok(()) => {
-            backup.cleanup();
-            operation
-        }
+        Ok(()) => match backup.cleanup() {
+            Ok(()) => operation,
+            Err(cleanup) => Error::InvalidInput(format!(
+                "{operation}; backup cleanup after link rollback also failed: {cleanup}"
+            )),
+        },
         Err(rollback) => Error::InvalidInput(format!(
             "default link activation failed: {operation}; link rollback failed: {rollback}; previous link state preserved at {}",
             backup.directory.display()
@@ -837,10 +950,12 @@ impl LinkBackup {
                 previous_link,
                 had_previous,
             }),
-            Err(error) => {
-                let _ = std::fs::remove_dir_all(&directory);
-                Err(error)
-            }
+            Err(error) => match crate::fsutil::remove_dir_all_checked(&directory) {
+                Ok(()) => Err(error),
+                Err(cleanup) => Err(Error::InvalidInput(format!(
+                    "{error}; link backup cleanup also failed: {cleanup}"
+                ))),
+            },
         }
     }
 
@@ -857,8 +972,18 @@ impl LinkBackup {
         Ok(())
     }
 
-    fn cleanup(&self) {
-        let _ = std::fs::remove_dir_all(&self.directory);
+    fn cleanup(&self) -> Result<()> {
+        self.cleanup_with(|path| std::fs::remove_dir_all(path))
+    }
+
+    fn cleanup_with<F>(&self, mut cleanup: F) -> Result<()>
+    where
+        F: FnMut(&Path) -> std::io::Result<()>,
+    {
+        cleanup(&self.directory).map_err(|source| Error::Cleanup {
+            path: self.directory.clone(),
+            source,
+        })
     }
 }
 
@@ -1115,16 +1240,34 @@ impl PendingSwap {
             .ok_or_else(|| std::io::Error::other("backup directory is missing"))
     }
 
-    fn cleanup_backups(&mut self) {
-        let mut directories: Vec<PathBuf> = [self.backup_dir.take(), self.binary_backup_dir.take()]
+    fn cleanup_backups(&mut self) -> Result<()> {
+        self.cleanup_backups_with(&mut |path| std::fs::remove_dir_all(path))
+    }
+
+    fn cleanup_backups_with<F>(&mut self, cleanup: &mut F) -> Result<()>
+    where
+        F: FnMut(&Path) -> std::io::Result<()>,
+    {
+        let mut directories: Vec<PathBuf> = [&self.backup_dir, &self.binary_backup_dir]
             .into_iter()
-            .flatten()
+            .filter_map(|directory| directory.as_ref())
+            .cloned()
             .collect();
         directories.sort();
         directories.dedup();
         for directory in directories {
-            let _ = std::fs::remove_dir_all(directory);
+            cleanup(&directory).map_err(|source| Error::Cleanup {
+                path: directory.clone(),
+                source,
+            })?;
+            if self.backup_dir.as_deref() == Some(directory.as_path()) {
+                self.backup_dir = None;
+            }
+            if self.binary_backup_dir.as_deref() == Some(directory.as_path()) {
+                self.binary_backup_dir = None;
+            }
         }
+        Ok(())
     }
 
     fn backup_locations(&self) -> String {
@@ -1142,11 +1285,19 @@ impl PendingSwap {
         }
     }
 
-    fn commit(mut self) {
+    fn commit(self) -> Result<()> {
+        self.commit_with_cleanup(|path| std::fs::remove_dir_all(path))
+    }
+
+    fn commit_with_cleanup<F>(mut self, mut cleanup: F) -> Result<()>
+    where
+        F: FnMut(&Path) -> std::io::Result<()>,
+    {
         let binary_ready = self.binary_destination.is_none() || self.binary_activated;
         if binary_ready && self.manifest_activated {
-            self.cleanup_backups();
+            self.cleanup_backups_with(&mut cleanup)?;
         }
+        Ok(())
     }
 
     fn fail_and_rollback(self, error: Error) -> Error {
@@ -1181,7 +1332,8 @@ impl PendingSwap {
             errors.push(format!("binary: {error}"));
         }
         if errors.is_empty() {
-            self.cleanup_backups();
+            self.cleanup_backups()
+                .map_err(|error| format!("backup cleanup after rollback failed: {error}"))?;
             Ok(())
         } else {
             Err(errors.join("; "))
@@ -1249,8 +1401,8 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        DEFAULT_FAULT_TEST_LOCK, DEFAULT_FAULTS, DefaultFaults, InstallOptions, PendingSwap,
-        install,
+        DEFAULT_FAULT_TEST_LOCK, DEFAULT_FAULTS, DefaultFaults, InstallOptions, LinkBackup,
+        PendingSwap, install,
     };
     use crate::config::Config;
     use crate::definitions::Reference;
@@ -1589,6 +1741,73 @@ mod tests {
             b"new-manifest"
         );
         fixture.assert_no_backups();
+    }
+
+    #[test]
+    fn commit_cleanup_failure_is_reported_without_rolling_back() {
+        let fixture = SwapFixture::new(true);
+        let pending = PendingSwap::activate_with_rename(
+            &fixture.install_dir,
+            &fixture.staged_binary,
+            &fixture.binary_destination,
+            &fixture.staged_manifest,
+            &fixture.manifest_destination,
+            |from: &Path, to: &Path| std::fs::rename(from, to),
+        )
+        .unwrap();
+        let backups = fixture.backup_dirs();
+        assert_eq!(backups.len(), 1);
+
+        let error = pending
+            .commit_with_cleanup(|_| Err(std::io::Error::other("injected commit cleanup failure")))
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("injected commit cleanup failure")
+        );
+        assert!(
+            error
+                .to_string()
+                .contains(&backups[0].display().to_string())
+        );
+        assert_eq!(
+            std::fs::read(&fixture.binary_destination).unwrap(),
+            b"new-binary"
+        );
+        assert_eq!(
+            std::fs::read(&fixture.manifest_destination).unwrap(),
+            b"new-manifest"
+        );
+        assert_eq!(
+            std::fs::read(backups[0].join("binary")).unwrap(),
+            b"old-binary"
+        );
+        assert_eq!(
+            std::fs::read(backups[0].join("manifest")).unwrap(),
+            b"old-manifest"
+        );
+    }
+
+    #[test]
+    fn link_backup_cleanup_failure_preserves_and_reports_the_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let link = temp.path().join("hugo");
+        let backup = LinkBackup::capture(&link).unwrap();
+
+        let error = backup
+            .cleanup_with(|_| Err(std::io::Error::other("injected link cleanup failure")))
+            .unwrap_err();
+
+        assert!(error.to_string().contains("injected link cleanup failure"));
+        assert!(
+            error
+                .to_string()
+                .contains(&backup.directory.display().to_string())
+        );
+        assert!(backup.directory.is_dir());
+        assert!(backup.directory.join("absent").is_file());
     }
 
     #[test]

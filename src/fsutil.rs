@@ -67,6 +67,13 @@ fn copy_atomic_file(source: &Path, destination: &Path, mode: u32) -> crate::Resu
     Ok(())
 }
 
+pub fn remove_dir_all_checked(path: &Path) -> crate::Result<()> {
+    std::fs::remove_dir_all(path).map_err(|source| crate::Error::Cleanup {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
 pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> crate::Result<()> {
     let parent = path
         .parent()

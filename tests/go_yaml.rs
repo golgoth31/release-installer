@@ -52,9 +52,12 @@ fn installed_manifest_matches_go_bytes() {
     let home = tempfile::tempdir().unwrap();
     let config = Config::defaults(home.path());
     std::fs::create_dir_all(&config.references.dir).unwrap();
+    let mut reference: Reference =
+        serde_yaml::from_slice(&std::fs::read(fixture("reference.yaml")).unwrap()).unwrap();
+    reference.metadata.name = "demo".to_owned();
     std::fs::write(
         config.references.dir.join("demo.yaml"),
-        std::fs::read(fixture("reference.yaml")).unwrap(),
+        serde_yaml::to_string(&reference).unwrap(),
     )
     .unwrap();
     let mut release = Release::new(&config, "demo", "v1.2.3").unwrap();

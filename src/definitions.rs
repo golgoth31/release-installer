@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
@@ -143,6 +144,68 @@ pub fn load_reference(path: &Path) -> Result<Reference> {
     let reference: Reference = serde_yaml::from_slice(&bytes)?;
     reference.validate()?;
     Ok(reference)
+}
+
+pub fn load_definition(path: &Path) -> Result<Reference> {
+    let reference = load_reference(path)?;
+    validate_definition_filename(path, &reference)?;
+    Ok(reference)
+}
+
+pub fn validate_definition_activation(
+    path: &Path,
+    reference: &Reference,
+    logical_names: &mut HashSet<String>,
+) -> Result<()> {
+    validate_definition_filename(path, reference)?;
+    if !logical_names.insert(reference.metadata.name.clone()) {
+        return Err(Error::InvalidInput(format!(
+            "duplicate logical definition name: {}",
+            reference.metadata.name
+        )));
+    }
+    Ok(())
+}
+
+fn validate_definition_filename(path: &Path, reference: &Reference) -> Result<()> {
+    if path.extension().and_then(|extension| extension.to_str()) != Some("yaml") {
+        return Err(Error::InvalidInput(format!(
+            "definition filename must have a .yaml extension: {}",
+            path.display()
+        )));
+    }
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| Error::InvalidInput("definition filename stem is not UTF-8".to_owned()))?;
+    validate_safe_definition_name(stem)?;
+    validate_safe_definition_name(&reference.metadata.name)?;
+    if stem != reference.metadata.name {
+        return Err(Error::InvalidInput(format!(
+            "definition filename/metadata mismatch for {}: filename stem {stem:?} does not match metadata.name {:?}",
+            path.display(),
+            reference.metadata.name
+        )));
+    }
+    Ok(())
+}
+
+fn validate_safe_definition_name(name: &str) -> Result<()> {
+    let mut components = Path::new(name).components();
+    let safe = !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|character| matches!(character, '/' | '\\' | '\0'))
+        && matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none();
+    if !safe {
+        return Err(Error::InvalidInput(format!(
+            "unsafe definition name: {name:?}"
+        )));
+    }
+    Ok(())
 }
 
 pub fn load_installed(path: &Path) -> Result<InstalledRelease> {

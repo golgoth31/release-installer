@@ -36,7 +36,7 @@ where
             return Err(transaction.rollback(error, &mut rename));
         }
     }
-    Ok(())
+    transaction.commit()
 }
 
 struct RemovalPlan {
@@ -59,9 +59,14 @@ impl RemovalPlan {
 
         let link_base = PathBuf::from(&installed.spec.path);
         validate_absolute_base(&link_base)?;
-        let binary = versioned_binary_path(&link_base, &binary_name, &installed.spec.version)?;
         let link_name =
             crate::template::render(&release.reference.spec.file.link, &installed.spec)?;
+        let binary = versioned_binary_path(
+            &link_base,
+            &binary_name,
+            &link_name,
+            &installed.spec.version,
+        )?;
         let link = default_link_path(&link_base, &binary_name, &link_name)?;
 
         let is_default =
@@ -195,19 +200,54 @@ impl StagedFile {
 
 struct RemovalTransaction {
     files: Vec<StagedFile>,
-    preserve: bool,
 }
 
 impl RemovalTransaction {
     fn new(targets: Vec<RemovalTarget>) -> Result<Self> {
-        let mut transaction = Self {
-            files: Vec::new(),
-            preserve: false,
-        };
+        let mut transaction = Self { files: Vec::new() };
         for target in targets {
-            transaction.files.push(StagedFile::new(target)?);
+            match StagedFile::new(target) {
+                Ok(file) => transaction.files.push(file),
+                Err(error) => {
+                    return match transaction.cleanup() {
+                        Ok(()) => Err(error),
+                        Err(cleanup) => Err(Error::InvalidInput(format!(
+                            "removal staging failed: {error}; backup cleanup also failed: {cleanup}"
+                        ))),
+                    };
+                }
+            }
         }
         Ok(transaction)
+    }
+
+    fn commit(self) -> Result<()> {
+        self.commit_with_cleanup(|path| std::fs::remove_dir_all(path))
+    }
+
+    fn commit_with_cleanup<F>(mut self, mut cleanup: F) -> Result<()>
+    where
+        F: FnMut(&Path) -> std::io::Result<()>,
+    {
+        self.cleanup_with(&mut cleanup)
+    }
+
+    fn cleanup(&mut self) -> Result<()> {
+        self.cleanup_with(&mut |path| std::fs::remove_dir_all(path))
+    }
+
+    fn cleanup_with<F>(&mut self, cleanup: &mut F) -> Result<()>
+    where
+        F: FnMut(&Path) -> std::io::Result<()>,
+    {
+        for file in &self.files {
+            cleanup(&file.directory).map_err(|source| Error::Cleanup {
+                path: file.directory.clone(),
+                source,
+            })?;
+        }
+        self.files.clear();
+        Ok(())
     }
 
     fn stage<F>(&mut self, index: usize, rename: &mut F) -> Result<()>
@@ -238,10 +278,14 @@ impl RemovalTransaction {
             }
         }
         if errors.is_empty() {
-            return operation;
+            return match self.cleanup() {
+                Ok(()) => operation,
+                Err(cleanup) => Error::InvalidInput(format!(
+                    "{operation}; backup cleanup after removal rollback also failed: {cleanup}"
+                )),
+            };
         }
 
-        self.preserve = true;
         let backups = self
             .files
             .iter()
@@ -253,17 +297,6 @@ impl RemovalTransaction {
             "removal failed: {operation}; rollback failed: {}; previous files preserved at {backups}",
             errors.join("; ")
         ))
-    }
-}
-
-impl Drop for RemovalTransaction {
-    fn drop(&mut self) {
-        if self.preserve {
-            return;
-        }
-        for file in &self.files {
-            let _ = std::fs::remove_dir_all(&file.directory);
-        }
     }
 }
 
@@ -343,7 +376,7 @@ fn absolute_normal(path: &Path) -> Result<PathBuf> {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{remove_all_with_rename, remove_with_rename};
+    use super::{RemovalTarget, RemovalTransaction, remove_all_with_rename, remove_with_rename};
     use crate::config::Config;
     use crate::definitions::Reference;
     use crate::release::Release;
@@ -467,6 +500,40 @@ mod tests {
             );
             fixture.assert_installed(fail_at);
         }
+    }
+
+    #[test]
+    fn commit_cleanup_failure_is_checked_and_preserves_the_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let target = root.join("binary");
+        std::fs::write(&target, b"old-binary").unwrap();
+        let mut transaction = RemovalTransaction::new(vec![RemovalTarget {
+            path: target.clone(),
+            root: root.clone(),
+        }])
+        .unwrap();
+        let backup = transaction.files[0].directory.clone();
+        transaction
+            .stage(0, &mut |from, to| std::fs::rename(from, to))
+            .unwrap();
+
+        let error = transaction
+            .commit_with_cleanup(|_| Err(std::io::Error::other("injected removal cleanup failure")))
+            .unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("injected removal cleanup failure")
+        );
+        assert!(error.to_string().contains(&backup.display().to_string()));
+        assert!(!target.exists());
+        assert_eq!(
+            std::fs::read(backup.join("previous")).unwrap(),
+            b"old-binary"
+        );
     }
 
     struct MultiFixture {

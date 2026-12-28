@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use flate2::Compression;
@@ -197,6 +198,42 @@ fn tar_gz_extracts_the_requested_regular_file_by_basename() {
 }
 
 #[test]
+fn zip_and_tar_stream_large_selected_files_to_nested_executable_destinations() {
+    let contents: Vec<u8> = (0..2 * 1024 * 1024)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    let archives = [
+        (
+            "large.zip",
+            zip_archive(&[("nested/hugo", contents.as_slice())]),
+        ),
+        (
+            "large.tar.gz",
+            tar_gz_archive(&[("nested/hugo", contents.as_slice(), tar::EntryType::Regular)]),
+        ),
+    ];
+
+    for (name, bytes) in archives {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = write_fixture(dir.path(), name, &bytes);
+        let destination = dir.path().join("missing/parents/hugo");
+
+        extract_archive(&archive, "hugo", &destination).unwrap();
+
+        assert_eq!(std::fs::read(&destination).unwrap(), contents);
+        assert_eq!(
+            std::fs::metadata(&destination)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o750,
+            "unexpected extraction mode for {name}"
+        );
+    }
+}
+
+#[test]
 fn unrelated_entries_are_not_staged() {
     for (name, bytes, expected) in [
         (
@@ -317,6 +354,25 @@ fn malformed_archive_preserves_an_existing_destination() {
 
     assert!(extract_archive(&archive, "hugo", &destination).is_err());
     assert_eq!(std::fs::read(destination).unwrap(), b"known-good-binary");
+}
+
+#[test]
+fn late_malformed_entry_preserves_an_existing_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let archive = write_fixture(
+        dir.path(),
+        "late-bad.tar.gz",
+        &tar_gz_archive(&[
+            ("nested/hugo", b"new-binary", tar::EntryType::Regular),
+            ("../escape", b"bad", tar::EntryType::Regular),
+        ]),
+    );
+    let destination = dir.path().join("hugo");
+    std::fs::write(&destination, b"known-good-binary").unwrap();
+
+    assert!(extract_archive(&archive, "hugo", &destination).is_err());
+    assert_eq!(std::fs::read(destination).unwrap(), b"known-good-binary");
+    assert!(!dir.path().join("escape").exists());
 }
 
 #[test]

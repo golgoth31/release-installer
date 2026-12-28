@@ -14,6 +14,12 @@ pub enum Error {
     Version(#[from] semver::Error),
     #[error("archive error: {0}")]
     Archive(String),
+    #[error("backup cleanup failed for {path:?}: {source}; backup preserved at {path:?}")]
+    Cleanup {
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
