@@ -138,6 +138,11 @@ fn string_scalar(value: &str, indentation: usize, style: Style) -> Result<String
     if requires_double_quotes(value) {
         return Ok(serde_json::to_string(value)?);
     }
+    // After Go's numeric checks, valid but unresolved integer syntax stays
+    // plain; serde_yaml may otherwise add single quotes for large values.
+    if resolve_go_integer(&value.replace('_', "")) == GoIntegerResolution::Unresolved {
+        return Ok(value.to_owned());
+    }
     let rendered = serde_yaml::to_string(value)?;
     Ok(rendered.trim_end_matches('\n').to_owned())
 }
@@ -217,19 +222,32 @@ fn looks_numeric(value: &str) -> bool {
         return false;
     }
     let plain = value.replace('_', "");
-    looks_go_integer(&plain) || looks_yaml_float(&plain).is_some_and(f64::is_finite)
+    matches!(resolve_go_integer(&plain), GoIntegerResolution::Numeric)
+        || looks_yaml_float(&plain).is_some_and(f64::is_finite)
 }
 
-fn looks_go_integer(value: &str) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoIntegerResolution {
+    Numeric,
+    Unresolved,
+    Invalid,
+}
+
+fn resolve_go_integer(value: &str) -> GoIntegerResolution {
     if !value.is_ascii() {
-        return false;
+        return GoIntegerResolution::Invalid;
     }
-    let (negative, unsigned) = value
-        .strip_prefix('-')
-        .map_or((false, value), |unsigned| (true, unsigned));
-    let unsigned = unsigned.strip_prefix('+').unwrap_or(unsigned);
-    if unsigned.is_empty() {
-        return false;
+    let (negative, has_sign, unsigned) = if let Some(unsigned) = value.strip_prefix('-') {
+        (true, true, unsigned)
+    } else if let Some(unsigned) = value.strip_prefix('+') {
+        (false, true, unsigned)
+    } else {
+        (false, false, value)
+    };
+    // Go's ParseInt accepts one sign and has an i64 range; ParseUint accepts
+    // no sign and has a u64 range. A second sign is invalid in both paths.
+    if unsigned.is_empty() || unsigned.starts_with(['+', '-']) {
+        return GoIntegerResolution::Invalid;
     }
     let (radix, digits) = if unsigned.len() > 2 && unsigned[..2].eq_ignore_ascii_case("0x") {
         (16, &unsigned[2..])
@@ -242,16 +260,28 @@ fn looks_go_integer(value: &str) -> bool {
     } else {
         (10, unsigned)
     };
-    if digits.is_empty() {
-        return false;
+    if digits.is_empty() || !digits.chars().all(|character| character.is_digit(radix)) {
+        return GoIntegerResolution::Invalid;
     }
-    let Ok(magnitude) = u128::from_str_radix(digits, radix) else {
-        return false;
-    };
-    if negative {
-        magnitude <= (1_u128 << 63)
+    let maximum = if negative {
+        1_u128 << 63
+    } else if has_sign {
+        i64::MAX as u128
     } else {
-        magnitude <= u128::from(u64::MAX)
+        u128::from(u64::MAX)
+    };
+    let significant = digits.trim_start_matches('0');
+    if significant.is_empty() {
+        return GoIntegerResolution::Numeric;
+    }
+    // The digit validation above means a parse error here is overflow.
+    let Ok(magnitude) = u128::from_str_radix(significant, radix) else {
+        return GoIntegerResolution::Unresolved;
+    };
+    if magnitude <= maximum {
+        GoIntegerResolution::Numeric
+    } else {
+        GoIntegerResolution::Unresolved
     }
 }
 

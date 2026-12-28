@@ -157,6 +157,39 @@ fn scalar_emission_matches_go_yaml_v2() {
 }
 
 #[test]
+fn signed_integer_emission_matches_go_yaml_v2() {
+    let cases = [
+        ("+0x7fffffffffffffff", "\"+0x7fffffffffffffff\""),
+        ("+0x8000000000000000", "+0x8000000000000000"),
+        ("+0x8000000000000001", "+0x8000000000000001"),
+        ("0x8000000000000000", "\"0x8000000000000000\""),
+        ("0xffffffffffffffff", "\"0xffffffffffffffff\""),
+        ("0x10000000000000000", "0x10000000000000000"),
+        ("-0x8000000000000000", "\"-0x8000000000000000\""),
+        ("-0x8000000000000001", "-0x8000000000000001"),
+        ("+0o777777777777777777777", "\"+0o777777777777777777777\""),
+        ("+0o1000000000000000000000", "+0o1000000000000000000000"),
+        ("-0o1000000000000000000000", "\"-0o1000000000000000000000\""),
+        ("-0o1000000000000000000001", "-0o1000000000000000000001"),
+        ("+0x_8000000000000000", "+0x_8000000000000000"),
+        ("-+1", "-+1"),
+        ("+-1", "+-1"),
+        ("--1", "--1"),
+        ("++1", "++1"),
+        ("-+0x1", "-+0x1"),
+        ("+-0x1", "+-0x1"),
+        ("-+0b1", "-+0b1"),
+        ("++0x1", "++0x1"),
+    ];
+
+    for (value, expected) in cases {
+        let actual = go_yaml::to_string(&serde_json::json!({ "name": value }), Style::V2)
+            .unwrap_or_else(|error| panic!("failed to emit {value:?}: {error}"));
+        assert_eq!(actual, format!("name: {expected}\n"), "value: {value:?}");
+    }
+}
+
+#[test]
 fn json_migration_uses_the_same_definition_bytes_and_mode() {
     let temp = tempfile::tempdir().unwrap();
     let output = temp.path().join("reference.yaml");
