@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
@@ -250,6 +251,38 @@ async fn failed_download_during_reinstall_preserves_binary_and_manifest_byte_for
 }
 
 #[tokio::test]
+async fn no_force_default_activation_updates_the_existing_manifest_without_downloading() {
+    let fixture = Fixture::new("http://127.0.0.1:9");
+    let mut release = fixture.release();
+    let original_manifest = fixture.manifest_bytes(&release);
+    fixture.write_existing(&release, b"known-good-binary", &original_manifest);
+    let mut options = fixture.options();
+    options.default = true;
+    options.force = false;
+
+    install(&mut release, &options, &fixture.home)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        std::fs::read(fixture.versioned_binary(&release)).unwrap(),
+        b"known-good-binary"
+    );
+    let installed = load_installed(&release.paths.version_file).unwrap();
+    assert!(installed.spec.default, "existing manifest remained stale");
+    assert!(release.installed.spec.default);
+    assert_eq!(
+        std::fs::read_to_string(&release.paths.default_file).unwrap(),
+        VERSION
+    );
+    assert_eq!(
+        std::fs::read_link(fixture.home.join("bin/hugo")).unwrap(),
+        fixture.versioned_binary(&release)
+    );
+    assert_no_transaction_artifacts(&release.paths.install_dir);
+}
+
+#[tokio::test]
 async fn missing_destination_parent_is_created_for_the_default_link() {
     let server = httpmock::MockServer::start_async().await;
     mock_asset(&server, 200, b"new-binary").await;
@@ -463,6 +496,44 @@ async fn archive_mode_installs_the_selected_binary() {
 }
 
 #[tokio::test]
+async fn pkg_mode_installs_the_binary_from_a_local_xar_odc_http_fixture() {
+    let server = httpmock::MockServer::start_async().await;
+    let package = xar_odc_with_binary(b"package-binary");
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(httpmock::Method::GET)
+                .path(format!("/{VERSION}/hugo.pkg"));
+            then.status(200).body(package);
+        })
+        .await;
+    let fixture = Fixture::new(&server.base_url());
+    fixture.update_reference(|reference| {
+        reference.spec.file.mode = "pkg".to_owned();
+        reference.spec.file.src = "hugo.pkg".to_owned();
+    });
+    let mut release = fixture.release();
+
+    install(&mut release, &fixture.options(), &fixture.home)
+        .await
+        .unwrap();
+
+    let binary = fixture.versioned_binary(&release);
+    assert_eq!(std::fs::read(&binary).unwrap(), b"package-binary");
+    assert_eq!(
+        std::fs::metadata(binary).unwrap().permissions().mode() & 0o777,
+        BINARY_MODE
+    );
+    assert_eq!(
+        load_installed(&release.paths.version_file)
+            .unwrap()
+            .spec
+            .binary,
+        "hugo"
+    );
+    mock.assert_async().await;
+}
+
+#[tokio::test]
 async fn install_cli_dispatches_and_prints_success_only_after_installation() {
     let server = httpmock::MockServer::start_async().await;
     let mock = server
@@ -582,4 +653,57 @@ fn tar_gz_with_binary(contents: &[u8]) -> Vec<u8> {
         .append_data(&mut header, "nested/hugo", contents)
         .unwrap();
     builder.into_inner().unwrap().finish().unwrap()
+}
+
+fn xar_odc_with_binary(contents: &[u8]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    write_odc_entry(&mut payload, "nested/hugo", contents, 0o100750);
+    write_odc_entry(&mut payload, "TRAILER!!!", b"", 0);
+
+    let toc = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <xar><toc><file id=\"1\"><data>\
+         <encoding style=\"application/octet-stream\"/>\
+         <length>{0}</length><offset>0</offset><size>{0}</size>\
+         </data><name>Payload</name><type>file</type></file></toc></xar>",
+        payload.len()
+    );
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(toc.as_bytes()).unwrap();
+    let compressed_toc = encoder.finish().unwrap();
+
+    let mut package = Vec::new();
+    package.extend_from_slice(b"xar!");
+    package.extend_from_slice(&28u16.to_be_bytes());
+    package.extend_from_slice(&1u16.to_be_bytes());
+    package.extend_from_slice(&(compressed_toc.len() as u64).to_be_bytes());
+    package.extend_from_slice(&(toc.len() as u64).to_be_bytes());
+    package.extend_from_slice(&0u32.to_be_bytes());
+    package.extend_from_slice(&compressed_toc);
+    package.extend_from_slice(&payload);
+    package
+}
+
+fn write_odc_entry(buffer: &mut Vec<u8>, name: &str, contents: &[u8], mode: u32) {
+    let mut name_with_nul = name.as_bytes().to_vec();
+    name_with_nul.push(0);
+    let header_start = buffer.len();
+    buffer.extend_from_slice(b"070707");
+    buffer.extend_from_slice(octal(0, 6).as_bytes());
+    buffer.extend_from_slice(octal(0, 6).as_bytes());
+    buffer.extend_from_slice(octal(u64::from(mode), 6).as_bytes());
+    buffer.extend_from_slice(octal(0, 6).as_bytes());
+    buffer.extend_from_slice(octal(0, 6).as_bytes());
+    buffer.extend_from_slice(octal(1, 6).as_bytes());
+    buffer.extend_from_slice(octal(0, 6).as_bytes());
+    buffer.extend_from_slice(octal(0, 11).as_bytes());
+    buffer.extend_from_slice(octal(name_with_nul.len() as u64, 6).as_bytes());
+    buffer.extend_from_slice(octal(contents.len() as u64, 11).as_bytes());
+    assert_eq!(buffer.len() - header_start, 76);
+    buffer.extend_from_slice(&name_with_nul);
+    buffer.extend_from_slice(contents);
+}
+
+fn octal(value: u64, width: usize) -> String {
+    format!("{value:0width$o}", width = width)
 }

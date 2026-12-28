@@ -31,11 +31,7 @@ pub async fn install(release: &mut Release, options: &InstallOptions, home: &Pat
     };
 
     if !options.force && plan.binary_destination.is_file() && plan.manifest_destination.is_file() {
-        if let Some(state) = default_state {
-            create_link_parent(&plan)?;
-            activate_default(&plan, home, &state)?;
-        }
-        release.installed = crate::definitions::load_installed(&plan.manifest_destination)?;
+        release.installed = reuse_existing(&plan, default_state.as_ref(), home)?;
         return Ok(());
     }
 
@@ -98,6 +94,44 @@ pub async fn install(release: &mut Release, options: &InstallOptions, home: &Pat
     pending.commit();
     release.installed = plan.installed;
     Ok(())
+}
+
+fn reuse_existing(
+    plan: &InstallPlan,
+    default_state: Option<&DefaultState>,
+    home: &Path,
+) -> Result<InstalledRelease> {
+    let mut installed = crate::definitions::load_installed(&plan.manifest_destination)?;
+    let Some(state) = default_state else {
+        return Ok(installed);
+    };
+
+    if installed.spec.default {
+        create_link_parent(plan)?;
+        activate_default(plan, home, state)?;
+        return Ok(installed);
+    }
+
+    installed.spec.default = true;
+    installed.validate()?;
+    let manifest_bytes = serde_yaml::to_string(&installed)?.into_bytes();
+    create_link_parent(plan)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".ri-install-")
+        .tempdir_in(&plan.install_dir)?;
+    let staged_manifest = staging.path().join("manifest.yaml");
+    atomic_write(&staged_manifest, &manifest_bytes, MANIFEST_MODE)?;
+    ensure_rename_destination(&plan.install_dir, &plan.manifest_destination)?;
+    let pending = PendingSwap::activate_manifest(
+        &plan.install_dir,
+        &staged_manifest,
+        &plan.manifest_destination,
+    )?;
+    if let Err(error) = activate_default(plan, home, state) {
+        return Err(pending.fail_and_rollback(error));
+    }
+    pending.commit();
+    Ok(installed)
 }
 
 struct InstallPlan {
@@ -667,8 +701,8 @@ fn replace_link(link: &Path, target: &Path) -> Result<()> {
 
 struct PendingSwap {
     backup_dir: Option<PathBuf>,
-    staged_binary: PathBuf,
-    binary_destination: PathBuf,
+    staged_binary: Option<PathBuf>,
+    binary_destination: Option<PathBuf>,
     staged_manifest: PathBuf,
     manifest_destination: PathBuf,
     binary_backed_up: bool,
@@ -695,10 +729,60 @@ impl PendingSwap {
         )
     }
 
+    fn activate_manifest(
+        install_dir: &Path,
+        staged_manifest: &Path,
+        manifest_destination: &Path,
+    ) -> Result<Self> {
+        Self::activate_manifest_with_rename(
+            install_dir,
+            staged_manifest,
+            manifest_destination,
+            |from, to| std::fs::rename(from, to),
+        )
+    }
+
     fn activate_with_rename<F>(
         install_dir: &Path,
         staged_binary: &Path,
         binary_destination: &Path,
+        staged_manifest: &Path,
+        manifest_destination: &Path,
+        rename: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(&Path, &Path) -> std::io::Result<()>,
+    {
+        Self::activate_parts_with_rename(
+            install_dir,
+            Some((staged_binary, binary_destination)),
+            staged_manifest,
+            manifest_destination,
+            rename,
+        )
+    }
+
+    fn activate_manifest_with_rename<F>(
+        install_dir: &Path,
+        staged_manifest: &Path,
+        manifest_destination: &Path,
+        rename: F,
+    ) -> Result<Self>
+    where
+        F: FnMut(&Path, &Path) -> std::io::Result<()>,
+    {
+        Self::activate_parts_with_rename(
+            install_dir,
+            None,
+            staged_manifest,
+            manifest_destination,
+            rename,
+        )
+    }
+
+    fn activate_parts_with_rename<F>(
+        install_dir: &Path,
+        binary: Option<(&Path, &Path)>,
         staged_manifest: &Path,
         manifest_destination: &Path,
         mut rename: F,
@@ -706,7 +790,10 @@ impl PendingSwap {
     where
         F: FnMut(&Path, &Path) -> std::io::Result<()>,
     {
-        let binary_exists = symlink_exists(binary_destination)?;
+        let binary_exists = match binary {
+            Some((_, destination)) => symlink_exists(destination)?,
+            None => false,
+        };
         let manifest_exists = symlink_exists(manifest_destination)?;
         let backup_dir = if binary_exists || manifest_exists {
             Some(
@@ -720,8 +807,8 @@ impl PendingSwap {
         };
         let mut pending = Self {
             backup_dir,
-            staged_binary: staged_binary.to_path_buf(),
-            binary_destination: binary_destination.to_path_buf(),
+            staged_binary: binary.map(|(staged, _)| staged.to_path_buf()),
+            binary_destination: binary.map(|(_, destination)| destination.to_path_buf()),
             staged_manifest: staged_manifest.to_path_buf(),
             manifest_destination: manifest_destination.to_path_buf(),
             binary_backed_up: false,
@@ -731,17 +818,23 @@ impl PendingSwap {
         };
 
         if binary_exists && let Err(error) = pending.backup_binary(&mut rename) {
-            return Err(pending.fail_and_rollback(Error::Io(error)));
+            return Err(pending.fail_and_rollback_with_rename(Error::Io(error), &mut rename));
         }
         if manifest_exists && let Err(error) = pending.backup_manifest(&mut rename) {
-            return Err(pending.fail_and_rollback(Error::Io(error)));
+            return Err(pending.fail_and_rollback_with_rename(Error::Io(error), &mut rename));
         }
-        if let Err(error) = rename(&pending.staged_binary, &pending.binary_destination) {
-            return Err(pending.fail_and_rollback(Error::Io(error)));
+        if binary.is_some() {
+            let activation = match (&pending.staged_binary, &pending.binary_destination) {
+                (Some(staged), Some(destination)) => rename(staged, destination),
+                _ => Err(std::io::Error::other("binary swap paths are missing")),
+            };
+            if let Err(error) = activation {
+                return Err(pending.fail_and_rollback_with_rename(Error::Io(error), &mut rename));
+            }
+            pending.binary_activated = true;
         }
-        pending.binary_activated = true;
         if let Err(error) = rename(&pending.staged_manifest, &pending.manifest_destination) {
-            return Err(pending.fail_and_rollback(Error::Io(error)));
+            return Err(pending.fail_and_rollback_with_rename(Error::Io(error), &mut rename));
         }
         pending.manifest_activated = true;
         Ok(pending)
@@ -751,8 +844,12 @@ impl PendingSwap {
     where
         F: FnMut(&Path, &Path) -> std::io::Result<()>,
     {
+        let destination = self
+            .binary_destination
+            .as_deref()
+            .ok_or_else(|| std::io::Error::other("binary destination is missing"))?;
         let backup = self.backup_path("binary")?;
-        rename(&self.binary_destination, &backup)?;
+        rename(destination, &backup)?;
         self.binary_backed_up = true;
         Ok(())
     }
@@ -775,7 +872,8 @@ impl PendingSwap {
     }
 
     fn commit(mut self) {
-        if self.binary_activated
+        let binary_ready = self.binary_destination.is_none() || self.binary_activated;
+        if binary_ready
             && self.manifest_activated
             && let Some(directory) = self.backup_dir.take()
         {
@@ -783,8 +881,16 @@ impl PendingSwap {
         }
     }
 
-    fn fail_and_rollback(mut self, error: Error) -> Error {
-        match self.rollback() {
+    fn fail_and_rollback(self, error: Error) -> Error {
+        let mut rename = |from: &Path, to: &Path| std::fs::rename(from, to);
+        self.fail_and_rollback_with_rename(error, &mut rename)
+    }
+
+    fn fail_and_rollback_with_rename<F>(mut self, error: Error, rename: &mut F) -> Error
+    where
+        F: FnMut(&Path, &Path) -> std::io::Result<()>,
+    {
+        match self.rollback_with_rename(rename) {
             Ok(()) => error,
             Err(rollback) => {
                 let backup = self
@@ -799,12 +905,15 @@ impl PendingSwap {
         }
     }
 
-    fn rollback(&mut self) -> std::result::Result<(), String> {
+    fn rollback_with_rename<F>(&mut self, rename: &mut F) -> std::result::Result<(), String>
+    where
+        F: FnMut(&Path, &Path) -> std::io::Result<()>,
+    {
         let mut errors = Vec::new();
-        if let Err(error) = self.rollback_manifest() {
+        if let Err(error) = self.rollback_manifest(rename) {
             errors.push(format!("manifest: {error}"));
         }
-        if let Err(error) = self.rollback_binary() {
+        if let Err(error) = self.rollback_binary(rename) {
             errors.push(format!("binary: {error}"));
         }
         if errors.is_empty() {
@@ -817,27 +926,40 @@ impl PendingSwap {
         }
     }
 
-    fn rollback_binary(&mut self) -> std::io::Result<()> {
+    fn rollback_binary<F>(&mut self, rename: &mut F) -> std::io::Result<()>
+    where
+        F: FnMut(&Path, &Path) -> std::io::Result<()>,
+    {
+        let Some(destination) = self.binary_destination.as_deref() else {
+            return Ok(());
+        };
         if self.binary_backed_up {
             let backup = self.backup_path("binary")?;
-            std::fs::rename(backup, &self.binary_destination)?;
+            rename(&backup, destination)?;
             self.binary_backed_up = false;
             self.binary_activated = false;
         } else if self.binary_activated {
-            std::fs::rename(&self.binary_destination, &self.staged_binary)?;
+            let staged = self
+                .staged_binary
+                .as_deref()
+                .ok_or_else(|| std::io::Error::other("staged binary is missing"))?;
+            rename(destination, staged)?;
             self.binary_activated = false;
         }
         Ok(())
     }
 
-    fn rollback_manifest(&mut self) -> std::io::Result<()> {
+    fn rollback_manifest<F>(&mut self, rename: &mut F) -> std::io::Result<()>
+    where
+        F: FnMut(&Path, &Path) -> std::io::Result<()>,
+    {
         if self.manifest_backed_up {
             let backup = self.backup_path("manifest")?;
-            std::fs::rename(backup, &self.manifest_destination)?;
+            rename(&backup, &self.manifest_destination)?;
             self.manifest_backed_up = false;
             self.manifest_activated = false;
         } else if self.manifest_activated {
-            std::fs::rename(&self.manifest_destination, &self.staged_manifest)?;
+            rename(&self.manifest_destination, &self.staged_manifest)?;
             self.manifest_activated = false;
         }
         Ok(())
@@ -903,6 +1025,13 @@ mod tests {
         }
 
         fn activate_with_failure(&self, fail_call: usize) -> (usize, crate::Result<PendingSwap>) {
+            self.activate_with_failures(&[(fail_call, "injected rename failure")])
+        }
+
+        fn activate_with_failures(
+            &self,
+            failures: &[(usize, &'static str)],
+        ) -> (usize, crate::Result<PendingSwap>) {
             let mut calls = 0;
             let result = PendingSwap::activate_with_rename(
                 &self.install_dir,
@@ -912,8 +1041,8 @@ mod tests {
                 &self.manifest_destination,
                 |from: &Path, to: &Path| {
                     calls += 1;
-                    if calls == fail_call {
-                        Err(std::io::Error::other("injected rename failure"))
+                    if let Some((_, message)) = failures.iter().find(|(call, _)| *call == calls) {
+                        Err(std::io::Error::other(*message))
                     } else {
                         std::fs::rename(from, to)
                     }
@@ -922,14 +1051,91 @@ mod tests {
             (calls, result)
         }
 
-        fn assert_no_backups(&self) {
-            let backups: Vec<_> = std::fs::read_dir(&self.install_dir)
+        fn backup_dirs(&self) -> Vec<PathBuf> {
+            std::fs::read_dir(&self.install_dir)
                 .unwrap()
-                .map(|entry| entry.unwrap().file_name())
-                .filter(|name| name.to_string_lossy().starts_with(".ri-backup-"))
-                .collect();
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with(".ri-backup-"))
+                })
+                .collect()
+        }
+
+        fn assert_no_backups(&self) {
+            let backups = self.backup_dirs();
             assert!(backups.is_empty(), "backups remain: {backups:?}");
         }
+    }
+
+    #[test]
+    fn default_activation_failure_rolls_back_manifest_only_activation() {
+        let fixture = SwapFixture::new(true);
+        let pending = match PendingSwap::activate_manifest_with_rename(
+            &fixture.install_dir,
+            &fixture.staged_manifest,
+            &fixture.manifest_destination,
+            |from: &Path, to: &Path| std::fs::rename(from, to),
+        ) {
+            Ok(pending) => pending,
+            Err(error) => panic!("manifest activation failed: {error}"),
+        };
+
+        let error = pending.fail_and_rollback(crate::Error::InvalidInput(
+            "injected default activation failure".to_owned(),
+        ));
+
+        assert!(
+            error
+                .to_string()
+                .contains("injected default activation failure")
+        );
+        assert_eq!(
+            std::fs::read(&fixture.manifest_destination).unwrap(),
+            b"old-manifest"
+        );
+        assert_eq!(
+            std::fs::read(&fixture.binary_destination).unwrap(),
+            b"old-binary"
+        );
+        fixture.assert_no_backups();
+    }
+
+    #[test]
+    fn activation_and_rollback_double_fault_preserves_backup_and_reports_errors() {
+        let fixture = SwapFixture::new(true);
+
+        let (calls, result) = fixture.activate_with_failures(&[
+            (4, "injected activation failure"),
+            (5, "injected rollback failure"),
+        ]);
+        let error = match result {
+            Ok(_) => panic!("double fault unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+
+        assert!(message.contains("injected activation failure"), "{message}");
+        assert!(message.contains("injected rollback failure"), "{message}");
+        assert_eq!(
+            calls, 6,
+            "activation and rollback both used the injected rename"
+        );
+        assert_eq!(
+            std::fs::read(&fixture.binary_destination).unwrap(),
+            b"old-binary"
+        );
+        assert!(!fixture.manifest_destination.exists());
+        let backups = fixture.backup_dirs();
+        assert_eq!(backups.len(), 1, "the previous manifest must survive");
+        assert!(
+            message.contains(&backups[0].display().to_string()),
+            "error did not contain backup location: {message}"
+        );
+        assert_eq!(
+            std::fs::read(backups[0].join("manifest")).unwrap(),
+            b"old-manifest"
+        );
     }
 
     #[test]
@@ -939,7 +1145,10 @@ mod tests {
         let (calls, result) = fixture.activate_with_failure(3);
 
         assert!(result.is_err());
-        assert_eq!(calls, 3, "two backups and failed binary activation");
+        assert_eq!(
+            calls, 5,
+            "two backups, failed binary activation, and two rollbacks"
+        );
         assert_eq!(
             std::fs::read(&fixture.binary_destination).unwrap(),
             b"old-binary"
@@ -966,7 +1175,10 @@ mod tests {
         let (calls, result) = fixture.activate_with_failure(4);
 
         assert!(result.is_err());
-        assert_eq!(calls, 4, "two backups and two activation attempts");
+        assert_eq!(
+            calls, 6,
+            "two backups, two activation attempts, and two rollbacks"
+        );
         assert_eq!(
             std::fs::read(&fixture.binary_destination).unwrap(),
             b"old-binary"
@@ -985,7 +1197,10 @@ mod tests {
         let (calls, result) = fixture.activate_with_failure(2);
 
         assert!(result.is_err());
-        assert_eq!(calls, 2, "binary activation and failed manifest activation");
+        assert_eq!(
+            calls, 3,
+            "binary activation, failed manifest activation, and binary rollback"
+        );
         assert!(!fixture.binary_destination.exists());
         assert!(!fixture.manifest_destination.exists());
         assert_eq!(
