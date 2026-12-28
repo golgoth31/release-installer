@@ -68,11 +68,6 @@ async fn run_with_api_base(cli: Cli, api_base: &str) -> Result<String> {
     }
 }
 
-#[doc(hidden)]
-pub async fn run_with_api_base_for_test(cli: Cli, api_base: &str) -> Result<String> {
-    run_with_api_base(cli, api_base).await
-}
-
 fn version(_config: &Config) -> String {
     let build = crate::build_info::BUILD;
     format!(
@@ -328,21 +323,50 @@ where
     F: FnMut(&Path, &Path) -> std::io::Result<()>,
 {
     let had_previous = existing_references_dir(destination)?;
-    let backup = transaction.join("previous");
-    if had_previous {
-        rename(destination, &backup)?;
+    let backup = if had_previous {
+        Some(persistent_backup_path(transaction)?)
+    } else {
+        None
+    };
+    if let Some(backup) = &backup {
+        rename(destination, backup)?;
     }
 
     match rename(staged, destination) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            if let Some(backup) = backup {
+                let _ = std::fs::remove_dir_all(backup);
+            }
+            Ok(())
+        }
         Err(error) => {
-            if had_previous && let Err(rollback) = rename(&backup, destination) {
+            if let Some(backup) = backup
+                && let Err(rollback) = rename(&backup, destination)
+            {
                 return Err(Error::InvalidInput(format!(
-                    "failed to activate definitions: {error}; rollback failed: {rollback}"
+                    "definitions transaction failed: activation error: {error}; rollback error: {rollback}; previous definitions preserved at {}",
+                    backup.display()
                 )));
             }
             Err(Error::Io(error))
         }
+    }
+}
+
+fn persistent_backup_path(transaction: &Path) -> Result<PathBuf> {
+    let name = transaction
+        .file_name()
+        .ok_or_else(|| Error::InvalidInput("transaction directory has no name".to_owned()))?;
+    let mut backup_name = name.to_os_string();
+    backup_name.push(".previous");
+    let backup = transaction.with_file_name(backup_name);
+    match std::fs::symlink_metadata(&backup) {
+        Ok(_) => Err(Error::InvalidInput(format!(
+            "backup destination already exists: {}",
+            backup.display()
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(backup),
+        Err(error) => Err(Error::Io(error)),
     }
 }
 
@@ -352,7 +376,113 @@ fn archive_error(error: impl std::fmt::Display) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::replace_references_with_rename;
+    use std::path::PathBuf;
+
+    use super::{Cli, Commands, ListArgs, replace_references_with_rename, run_with_api_base};
+    use crate::config::Config;
+    use crate::definitions::Reference;
+
+    struct TestContext {
+        _temp: tempfile::TempDir,
+        config_path: PathBuf,
+        references_dir: PathBuf,
+    }
+
+    impl TestContext {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let config = Config::defaults(temp.path());
+            let config_path = temp.path().join("config.yaml");
+            let references_dir = config.references.dir.clone();
+            std::fs::write(
+                &config_path,
+                serde_yaml::to_string(&config).expect("failed to serialize test config"),
+            )
+            .expect("failed to write test config");
+            Self {
+                _temp: temp,
+                config_path,
+                references_dir,
+            }
+        }
+
+        fn write_reference(&self, name: &str, owner: &str, repo: &str) {
+            std::fs::create_dir_all(&self.references_dir).unwrap();
+            let mut reference: Reference =
+                serde_yaml::from_str(include_str!("../tests/fixtures/reference.yaml"))
+                    .expect("failed to parse reference fixture");
+            reference.metadata.name = name.to_owned();
+            reference.spec.repo.owner = owner.to_owned();
+            reference.spec.repo.name = repo.to_owned();
+            reference.spec.file.binary = name.to_owned();
+            reference.spec.file.url =
+                format!("https://artifacts.example.test/{name}/") + "{{ .Version }}";
+            std::fs::write(
+                self.references_dir.join(format!("{name}.yaml")),
+                serde_yaml::to_string(&reference).expect("failed to serialize reference"),
+            )
+            .expect("failed to write reference");
+        }
+
+        fn list_cli(&self, name: &str, number: usize) -> Cli {
+            Cli {
+                config: Some(self.config_path.clone()),
+                debug: false,
+                command: Commands::List(ListArgs {
+                    release: Some(name.to_owned()),
+                    installed: false,
+                    number,
+                    noformat: true,
+                }),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn list_release_noformat_uses_private_api_injection_not_artifact_host() {
+        let server = httpmock::MockServer::start_async().await;
+        let mock = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/repos/gohugoio/hugo/releases")
+                    .query_param("per_page", "2");
+                then.status(200).json_body(serde_json::json!([
+                    { "tag_name": "v0.150.0" },
+                    { "tag_name": "v0.149.0" }
+                ]));
+            })
+            .await;
+        let context = TestContext::new();
+        context.write_reference("hugo", "gohugoio", "hugo");
+
+        let output = run_with_api_base(context.list_cli("hugo", 2), &server.base_url())
+            .await
+            .unwrap();
+
+        assert_eq!(output, "v0.150.0\nv0.149.0\n");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn list_release_noformat_accepts_an_empty_github_response() {
+        let server = httpmock::MockServer::start_async().await;
+        let mock = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/repos/owner/empty/releases");
+                then.status(200).json_body(serde_json::json!([]));
+            })
+            .await;
+        let context = TestContext::new();
+        context.write_reference("empty", "owner", "empty");
+
+        let output = run_with_api_base(context.list_cli("empty", 5), &server.base_url())
+            .await
+            .unwrap();
+
+        assert_eq!(output, "");
+        mock.assert_async().await;
+    }
 
     #[test]
     fn activation_failure_restores_previous_definitions() {
@@ -386,6 +516,49 @@ mod tests {
             std::fs::read(staged.join("hugo.yaml")).unwrap(),
             b"new definitions"
         );
-        assert!(!transaction.join("previous").exists());
+        assert!(!temp.path().join("transaction.previous").exists());
+    }
+
+    #[test]
+    fn double_activation_and_rollback_failure_preserves_sibling_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let transaction = tempfile::tempdir_in(temp.path()).unwrap();
+        let staged = transaction.path().join("staged");
+        let destination = temp.path().join("references");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(destination.join("hugo.yaml"), b"previous definitions").unwrap();
+        std::fs::write(staged.join("hugo.yaml"), b"new definitions").unwrap();
+        let mut backup_name = transaction.path().file_name().unwrap().to_os_string();
+        backup_name.push(".previous");
+        let backup = transaction.path().with_file_name(backup_name);
+        let mut rename_calls = 0;
+
+        let result = replace_references_with_rename(
+            &staged,
+            &destination,
+            transaction.path(),
+            |from, to| {
+                rename_calls += 1;
+                match rename_calls {
+                    2 => Err(std::io::Error::other("injected activation failure")),
+                    3 => Err(std::io::Error::other("injected rollback failure")),
+                    _ => std::fs::rename(from, to),
+                }
+            },
+        );
+        let message = result.unwrap_err().to_string();
+        drop(transaction);
+
+        assert_eq!(rename_calls, 3, "backup, activation, and rollback");
+        assert_eq!(
+            std::fs::read(backup.join("hugo.yaml")).unwrap(),
+            b"previous definitions",
+            "the only previous copy must survive transaction cleanup"
+        );
+        assert!(!destination.exists());
+        assert!(message.contains("injected activation failure"));
+        assert!(message.contains("injected rollback failure"));
+        assert!(message.contains(&backup.display().to_string()));
     }
 }

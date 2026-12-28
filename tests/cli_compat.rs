@@ -250,67 +250,6 @@ async fn download_http_errors_preserve_the_previous_file() {
     assert_eq!(std::fs::read(destination).unwrap(), b"previous contents");
 }
 
-#[tokio::test]
-async fn list_release_noformat_uses_injected_api_base_not_artifact_host() {
-    let server = httpmock::MockServer::start_async().await;
-    let mock = server
-        .mock_async(|when, then| {
-            when.method(httpmock::Method::GET)
-                .path("/repos/gohugoio/hugo/releases")
-                .query_param("per_page", "2");
-            then.status(200).json_body(serde_json::json!([
-                { "tag_name": "v0.150.0" },
-                { "tag_name": "v0.149.0" }
-            ]));
-        })
-        .await;
-    let fixture = CliFixture::new(&server.base_url());
-    fixture.write_reference(
-        "hugo",
-        "gohugoio",
-        "hugo",
-        "https://artifacts.example.test/hugo/{{ .Version }}",
-    );
-
-    let output = ri::cli::run_with_api_base_for_test(
-        fixture.cli(&["list", "hugo", "--number", "2", "--noformat"]),
-        &server.base_url(),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(output, "v0.150.0\nv0.149.0\n");
-    mock.assert_async().await;
-}
-
-#[tokio::test]
-async fn list_release_noformat_accepts_an_empty_github_response() {
-    let server = httpmock::MockServer::start_async().await;
-    server
-        .mock_async(|when, then| {
-            when.method(httpmock::Method::GET)
-                .path("/repos/owner/empty/releases");
-            then.status(200).json_body(serde_json::json!([]));
-        })
-        .await;
-    let fixture = CliFixture::new(&server.base_url());
-    fixture.write_reference(
-        "empty",
-        "owner",
-        "empty",
-        "https://artifacts.example.test/empty/{{ .Version }}",
-    );
-
-    let output = ri::cli::run_with_api_base_for_test(
-        fixture.cli(&["list", "empty", "--noformat"]),
-        &server.base_url(),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(output, "");
-}
-
 #[test]
 fn list_without_a_release_reads_local_yaml_definitions() {
     let fixture = CliFixture::new("http://127.0.0.1:9");
