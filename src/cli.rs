@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -11,6 +12,7 @@ use crate::release::Release;
 use crate::{Error, Result};
 
 const DEFINITIONS_ARCHIVE: &str = "ri-releases-definitions.tar.gz";
+const GITHUB_API_BASE: &str = "https://api.github.com";
 
 #[derive(Debug, Parser)]
 #[command(name = "ri", about = "A tool to download and install binaries")]
@@ -43,44 +45,59 @@ pub struct ListArgs {
 }
 
 pub async fn run(cli: Cli) -> crate::Result<()> {
+    let output = run_with_api_base(cli, GITHUB_API_BASE).await?;
+    let stdout = std::io::stdout();
+    let mut lock = stdout.lock();
+    lock.write_all(output.as_bytes())?;
+    lock.flush()?;
+    Ok(())
+}
+
+async fn run_with_api_base(cli: Cli, api_base: &str) -> Result<String> {
     let home = dirs::home_dir()
         .ok_or_else(|| Error::InvalidInput("unable to determine home directory".to_owned()))?;
     let config = Config::load(cli.config.as_deref(), &home)?;
 
     match cli.command {
-        Commands::Init => init(&config).await,
-        Commands::List(args) => list(&config, &args).await,
-        Commands::Version => version(&config),
+        Commands::Init => {
+            init(&config).await?;
+            Ok(String::new())
+        }
+        Commands::List(args) => list(&config, &args, api_base).await,
+        Commands::Version => Ok(version(&config)),
     }
 }
 
-fn version(_config: &Config) -> Result<()> {
-    let build = crate::build_info::BUILD;
-    println!(
-        "Version: {}\nBuild date: {}\nBuild by: {}",
-        build.version, build.date, build.built_by
-    );
-    Ok(())
+#[doc(hidden)]
+pub async fn run_with_api_base_for_test(cli: Cli, api_base: &str) -> Result<String> {
+    run_with_api_base(cli, api_base).await
 }
 
-async fn list(config: &Config, args: &ListArgs) -> Result<()> {
+fn version(_config: &Config) -> String {
+    let build = crate::build_info::BUILD;
+    format!(
+        "Version: {}\nBuild date: {}\nBuild by: {}\n",
+        build.version, build.date, build.built_by
+    )
+}
+
+async fn list(config: &Config, args: &ListArgs, api_base: &str) -> Result<String> {
     match (&args.release, args.installed) {
         (Some(name), true) => list_installed_versions(config, name, args.noformat),
-        (Some(name), false) => list_github_versions(config, name, args).await,
+        (Some(name), false) => list_github_versions(config, name, args, api_base).await,
         (None, _) => list_references(config, args),
     }
 }
 
-fn list_references(config: &Config, args: &ListArgs) -> Result<()> {
+fn list_references(config: &Config, args: &ListArgs) -> Result<String> {
+    let mut output = String::new();
     if !args.noformat {
-        println!(
-            "{}",
-            if args.installed {
-                "Installed releases"
-            } else {
-                "Available releases"
-            }
-        );
+        output.push_str(if args.installed {
+            "Installed releases"
+        } else {
+            "Available releases"
+        });
+        output.push('\n');
     }
 
     for reference in local_references(config)? {
@@ -94,20 +111,20 @@ fn list_references(config: &Config, args: &ListArgs) -> Result<()> {
         match (args.noformat, default) {
             (_, Some(version)) => {
                 if args.noformat {
-                    println!("{name} ({version})");
+                    output.push_str(&format!("{name} ({version})\n"));
                 } else {
-                    println!("√ {name} ({version})");
+                    output.push_str(&format!("√ {name} ({version})\n"));
                 }
             }
-            (true, None) => println!("{name}"),
-            (false, None) => println!("» {name}"),
+            (true, None) => output.push_str(&format!("{name}\n")),
+            (false, None) => output.push_str(&format!("» {name}\n")),
         }
     }
 
     if !args.noformat {
-        println!();
+        output.push('\n');
     }
-    Ok(())
+    Ok(output)
 }
 
 fn local_references(config: &Config) -> Result<Vec<Reference>> {
@@ -131,83 +148,66 @@ fn local_references(config: &Config) -> Result<Vec<Reference>> {
     paths.iter().map(|path| load_reference(path)).collect()
 }
 
-fn list_installed_versions(config: &Config, name: &str, noformat: bool) -> Result<()> {
+fn list_installed_versions(config: &Config, name: &str, noformat: bool) -> Result<String> {
     let release = Release::new(config, name, "")?;
     let default = release.default_version()?;
+    let mut output = String::new();
     if !noformat {
-        println!("Installed versions for release {name:?}");
+        output.push_str(&format!("Installed versions for release {name:?}\n"));
     }
 
     for version in release.list_versions()? {
         let installed = Release::load(config, name, &version)?;
-        print_version(
+        output.push_str(&format_version(
             &installed.installed.spec.version,
             default.as_deref(),
             noformat,
-        );
+        ));
     }
     if !noformat {
-        println!();
+        output.push('\n');
     }
-    Ok(())
+    Ok(output)
 }
 
-async fn list_github_versions(config: &Config, name: &str, args: &ListArgs) -> Result<()> {
+async fn list_github_versions(
+    config: &Config,
+    name: &str,
+    args: &ListArgs,
+    api_base: &str,
+) -> Result<String> {
     let release = Release::new(config, name, "")?;
     let default = release.default_version()?;
-    let api_base = github_api_base(&release.reference)?;
     let client = reqwest::Client::new();
     let versions = crate::network::github_versions_at(
         &client,
-        &api_base,
+        api_base,
         &release.reference.spec.repo.owner,
         &release.reference.spec.repo.name,
         args.number,
     )
     .await?;
 
+    let mut output = String::new();
     if !args.noformat {
-        println!("Available versions for release {name:?}");
+        output.push_str(&format!("Available versions for release {name:?}\n"));
     }
     for version in versions {
-        print_version(&version, default.as_deref(), args.noformat);
+        output.push_str(&format_version(&version, default.as_deref(), args.noformat));
     }
     if !args.noformat {
-        println!();
+        output.push('\n');
     }
-    Ok(())
+    Ok(output)
 }
 
-fn print_version(version: &str, default: Option<&str>, noformat: bool) {
+fn format_version(version: &str, default: Option<&str>, noformat: bool) -> String {
     if noformat {
-        println!("{version}");
+        format!("{version}\n")
     } else if default == Some(version) {
-        println!("√ {version}");
+        format!("√ {version}\n")
     } else {
-        println!("» {version}");
-    }
-}
-
-fn github_api_base(reference: &Reference) -> Result<String> {
-    let url = reqwest::Url::parse(&reference.spec.file.url)
-        .map_err(|error| Error::InvalidInput(format!("invalid release URL: {error}")))?;
-    if url.scheme() != "http" && url.scheme() != "https" {
-        return Err(Error::InvalidInput(
-            "release URL must use HTTP or HTTPS".to_owned(),
-        ));
-    }
-
-    if url
-        .host_str()
-        .is_some_and(|host| host.eq_ignore_ascii_case("github.com"))
-    {
-        let mut base = format!("{}://api.github.com", url.scheme());
-        if let Some(port) = url.port() {
-            base.push_str(&format!(":{port}"));
-        }
-        Ok(base)
-    } else {
-        Ok(url.origin().ascii_serialization())
+        format!("» {version}\n")
     }
 }
 
@@ -313,16 +313,30 @@ fn validate_definition_path(path: &Path) -> Result<()> {
 }
 
 fn replace_references(staged: &Path, destination: &Path, transaction: &Path) -> Result<()> {
+    replace_references_with_rename(staged, destination, transaction, |from, to| {
+        std::fs::rename(from, to)
+    })
+}
+
+fn replace_references_with_rename<F>(
+    staged: &Path,
+    destination: &Path,
+    transaction: &Path,
+    mut rename: F,
+) -> Result<()>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     let had_previous = existing_references_dir(destination)?;
     let backup = transaction.join("previous");
     if had_previous {
-        std::fs::rename(destination, &backup)?;
+        rename(destination, &backup)?;
     }
 
-    match std::fs::rename(staged, destination) {
+    match rename(staged, destination) {
         Ok(()) => Ok(()),
         Err(error) => {
-            if had_previous && let Err(rollback) = std::fs::rename(&backup, destination) {
+            if had_previous && let Err(rollback) = rename(&backup, destination) {
                 return Err(Error::InvalidInput(format!(
                     "failed to activate definitions: {error}; rollback failed: {rollback}"
                 )));
@@ -334,4 +348,44 @@ fn replace_references(staged: &Path, destination: &Path, transaction: &Path) -> 
 
 fn archive_error(error: impl std::fmt::Display) -> Error {
     Error::Archive(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::replace_references_with_rename;
+
+    #[test]
+    fn activation_failure_restores_previous_definitions() {
+        let temp = tempfile::tempdir().unwrap();
+        let transaction = temp.path().join("transaction");
+        let staged = transaction.join("staged");
+        let destination = temp.path().join("references");
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::create_dir_all(&destination).unwrap();
+        std::fs::write(destination.join("hugo.yaml"), b"previous definitions").unwrap();
+        std::fs::write(staged.join("hugo.yaml"), b"new definitions").unwrap();
+        let mut rename_calls = 0;
+
+        let result =
+            replace_references_with_rename(&staged, &destination, &transaction, |from, to| {
+                rename_calls += 1;
+                if rename_calls == 2 {
+                    Err(std::io::Error::other("injected activation failure"))
+                } else {
+                    std::fs::rename(from, to)
+                }
+            });
+
+        assert!(matches!(result, Err(crate::Error::Io(_))));
+        assert_eq!(rename_calls, 3, "backup, activation, and rollback");
+        assert_eq!(
+            std::fs::read(destination.join("hugo.yaml")).unwrap(),
+            b"previous definitions"
+        );
+        assert_eq!(
+            std::fs::read(staged.join("hugo.yaml")).unwrap(),
+            b"new definitions"
+        );
+        assert!(!transaction.join("previous").exists());
+    }
 }

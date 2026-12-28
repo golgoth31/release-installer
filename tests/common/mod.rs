@@ -51,6 +51,18 @@ impl CliFixture {
         command
     }
 
+    pub fn cli(&self, args: &[&str]) -> ri::cli::Cli {
+        use clap::Parser;
+
+        let config = self
+            .config_path
+            .to_str()
+            .expect("fixture config path was not UTF-8");
+        let mut argv = vec!["ri", "--config", config];
+        argv.extend_from_slice(args);
+        ri::cli::Cli::parse_from(argv)
+    }
+
     pub fn write_reference(&self, name: &str, owner: &str, repo: &str, file_url: &str) {
         std::fs::create_dir_all(&self.references_dir).expect("failed to create references dir");
         std::fs::write(

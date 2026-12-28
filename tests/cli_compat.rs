@@ -250,8 +250,8 @@ async fn download_http_errors_preserve_the_previous_file() {
     assert_eq!(std::fs::read(destination).unwrap(), b"previous contents");
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn list_release_noformat_prints_plain_github_versions() {
+#[tokio::test]
+async fn list_release_noformat_uses_injected_api_base_not_artifact_host() {
     let server = httpmock::MockServer::start_async().await;
     let mock = server
         .mock_async(|when, then| {
@@ -269,20 +269,21 @@ async fn list_release_noformat_prints_plain_github_versions() {
         "hugo",
         "gohugoio",
         "hugo",
-        &format!("{}/releases/download/{{{{ .Version }}}}", server.base_url()),
+        "https://artifacts.example.test/hugo/{{ .Version }}",
     );
 
-    fixture
-        .command()
-        .args(["list", "hugo", "--number", "2", "--noformat"])
-        .assert()
-        .success()
-        .stdout("v0.150.0\nv0.149.0\n")
-        .stderr("");
+    let output = ri::cli::run_with_api_base_for_test(
+        fixture.cli(&["list", "hugo", "--number", "2", "--noformat"]),
+        &server.base_url(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(output, "v0.150.0\nv0.149.0\n");
     mock.assert_async().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn list_release_noformat_accepts_an_empty_github_response() {
     let server = httpmock::MockServer::start_async().await;
     server
@@ -297,16 +298,17 @@ async fn list_release_noformat_accepts_an_empty_github_response() {
         "empty",
         "owner",
         "empty",
-        &format!("{}/releases/download/{{{{ .Version }}}}", server.base_url()),
+        "https://artifacts.example.test/empty/{{ .Version }}",
     );
 
-    fixture
-        .command()
-        .args(["list", "empty", "--noformat"])
-        .assert()
-        .success()
-        .stdout("")
-        .stderr("");
+    let output = ri::cli::run_with_api_base_for_test(
+        fixture.cli(&["list", "empty", "--noformat"]),
+        &server.base_url(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(output, "");
 }
 
 #[test]
