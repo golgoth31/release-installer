@@ -87,14 +87,12 @@ fn extract_zip(file: File, binary_name: &str, destination: &Path) -> Result<()> 
                 let file_type = mode & UNIX_FILE_TYPE_MASK;
                 file_type == 0 || file_type == UNIX_REGULAR_FILE
             });
-        if !regular {
+        if !regular || !has_basename(&path, binary_name) {
             continue;
         }
 
         let output = copy_to_staging(&mut entry, staging.path(), &path)?;
-        if has_basename(&path, binary_name) {
-            selected = Some(output);
-        }
+        selected = Some(output);
     }
 
     write_selected(selected, binary_name, destination)
@@ -115,14 +113,12 @@ fn extract_tar_gz<R: Read>(reader: R, binary_name: &str, destination: &Path) -> 
         if entry_type.is_dir() {
             continue;
         }
-        if !entry_type.is_file() {
+        if !entry_type.is_file() || !has_basename(&path, binary_name) {
             continue;
         }
 
         let output = copy_to_staging(&mut entry, staging.path(), &path)?;
-        if has_basename(&path, binary_name) {
-            selected = Some(output);
-        }
+        selected = Some(output);
     }
 
     write_selected(selected, binary_name, destination)
@@ -220,10 +216,7 @@ fn find_cpio_file(archive: &[u8], file_name: &str) -> Result<Range<usize>> {
         let data_offset = u64::try_from(name_range.end)
             .map_err(|_| Error::Archive("offset overflow".to_owned()))?;
         let data_range = checked_range(archive.len(), data_offset, filesize)?;
-        let next_offset = data_range.end;
-        if next_offset <= offset {
-            return Err(Error::Archive("CPIO entry does not advance".to_owned()));
-        }
+        let next_offset = checked_next_offset(offset, &data_range)?;
 
         let name = trim_trailing_nuls(&archive[name_range]);
         if name == ODC_TRAILER {
@@ -235,6 +228,13 @@ fn find_cpio_file(archive: &[u8], file_name: &str) -> Result<Range<usize>> {
         }
         offset = next_offset;
     }
+}
+
+fn checked_next_offset(offset: usize, data_range: &Range<usize>) -> Result<usize> {
+    if data_range.end <= offset {
+        return Err(Error::Archive("CPIO entry does not advance".to_owned()));
+    }
+    Ok(data_range.end)
 }
 
 fn checked_range(len: usize, offset: u64, size: u64) -> Result<Range<usize>> {
@@ -277,4 +277,23 @@ fn missing_cpio_file(file_name: &str) -> Error {
 
 fn archive_error(error: impl std::fmt::Display) -> Error {
     Error::Archive(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::checked_next_offset;
+    use crate::Error;
+
+    #[test]
+    fn non_advancing_zero_length_entry_is_rejected() {
+        let offset = 76;
+        let zero_length_entry = offset..offset;
+
+        let error = checked_next_offset(offset, &zero_length_entry).unwrap_err();
+
+        assert!(matches!(
+            error,
+            Error::Archive(message) if message == "CPIO entry does not advance"
+        ));
+    }
 }

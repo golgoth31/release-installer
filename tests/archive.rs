@@ -197,6 +197,43 @@ fn tar_gz_extracts_the_requested_regular_file_by_basename() {
 }
 
 #[test]
+fn unrelated_entries_are_not_staged() {
+    for (name, bytes, expected) in [
+        (
+            "staging.zip",
+            zip_archive(&[
+                ("nested/hugo", b"zip-binary"),
+                ("blocked", b"regular-file"),
+                ("blocked/child", b"would-require-a-directory"),
+            ]),
+            &b"zip-binary"[..],
+        ),
+        (
+            "staging.tar.gz",
+            tar_gz_archive(&[
+                ("nested/hugo", b"tar-binary", tar::EntryType::Regular),
+                ("blocked", b"regular-file", tar::EntryType::Regular),
+                (
+                    "blocked/child",
+                    b"would-require-a-directory",
+                    tar::EntryType::Regular,
+                ),
+            ]),
+            &b"tar-binary"[..],
+        ),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = write_fixture(dir.path(), name, &bytes);
+        let destination = dir.path().join("hugo");
+
+        extract_archive(&archive, "hugo", &destination)
+            .unwrap_or_else(|error| panic!("unrelated entry was staged from {name}: {error}"));
+
+        assert_eq!(std::fs::read(destination).unwrap(), expected);
+    }
+}
+
+#[test]
 fn archive_missing_binary_returns_an_error_without_a_destination() {
     for (name, bytes) in [
         ("missing.zip", zip_archive(&[("other", b"x")])),
@@ -438,20 +475,26 @@ fn overflowing_xar_offset_returns_an_error() {
 #[test]
 fn xar_payload_size_limit_is_enforced() {
     let dir = tempfile::tempdir().unwrap();
+    let declared_size = xara::DEFAULT_MAX_FILE_SIZE + 1;
     let package = write_fixture(
         dir.path(),
         "bad.pkg",
-        &xar_package(
-            b"",
-            0,
-            0,
-            xara::DEFAULT_MAX_FILE_SIZE + 1,
-            "application/x-gzip",
-        ),
+        &xar_package(b"", 0, 0, declared_size, "application/x-gzip"),
     );
     let destination = dir.path().join("hugo");
 
-    assert!(extract_pkg_file(&package, "hugo", &destination).is_err());
+    let error = extract_pkg_file(&package, "hugo", &destination).unwrap_err();
+    let message = match error {
+        ri::Error::Archive(message) => message,
+        other => panic!("expected archive error, got {other}"),
+    };
+    assert_eq!(
+        message,
+        format!(
+            "entry declares {declared_size} uncompressed bytes, over the limit of {}",
+            xara::DEFAULT_MAX_FILE_SIZE
+        )
+    );
     assert!(!destination.exists());
 }
 
@@ -496,7 +539,7 @@ fn invalid_octal_field_returns_an_error() {
 }
 
 #[test]
-fn zero_length_unadvancing_cpio_entry_returns_an_error() {
+fn zero_namesize_cpio_entry_returns_an_error() {
     let dir = tempfile::tempdir().unwrap();
     let mut cpio = Vec::new();
     write_odc_entry_raw(
