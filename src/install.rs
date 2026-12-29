@@ -76,13 +76,13 @@ impl InstallReport {
 }
 
 pub async fn install(release: &mut Release, options: &InstallOptions, home: &Path) -> Result<()> {
-    install_with_report(release, options, home)
+    install_with_report(release, options, home, None, |_| Ok(()))
         .await
         .map(|_| ())
 }
 
 /// Installs a release after `check` accepts the binary, which it sees before activation.
-pub(crate) async fn install_checked_with_progress(
+pub(crate) async fn install_checked(
     release: &mut Release,
     options: &InstallOptions,
     home: &Path,
@@ -103,14 +103,6 @@ pub(crate) async fn install_checked_with_progress(
 }
 
 pub(crate) async fn install_with_report(
-    release: &mut Release,
-    options: &InstallOptions,
-    home: &Path,
-) -> Result<InstallReport> {
-    install_with_report_with_progress(release, options, home, None, |_| Ok(())).await
-}
-
-pub(crate) async fn install_with_report_with_progress(
     release: &mut Release,
     options: &InstallOptions,
     home: &Path,
@@ -225,10 +217,9 @@ async fn install_with(
     }
 
     let link_backup = if default_activated {
-        if let Err(error) = on_event(InstallEvent::LinkingDefault(&report)) {
-            return Err(pending.fail_and_rollback(error));
-        }
-        match activate_default(&plan, home, default_io) {
+        let linked = on_event(InstallEvent::LinkingDefault(&report))
+            .and_then(|()| activate_default(&plan, home, default_io));
+        match linked {
             Ok(backup) => Some(backup),
             Err(error) => return Err(pending.fail_and_rollback(error)),
         }
@@ -313,10 +304,9 @@ fn reuse_existing(
     let (_staging, staged_manifest) = stage_manifest(&plan.paths.install_dir, &manifest_bytes)?;
     ensure_parent_within(&plan.paths.install_dir, &plan.paths.version_file)?;
     let pending = PendingSwap::activate(&[manifest_swap(plan, &staged_manifest)], rename)?;
-    if let Err(error) = on_event(InstallEvent::LinkingDefault(report)) {
-        return Err(pending.fail_and_rollback(error));
-    }
-    let backup = match activate_default(plan, home, default_io) {
+    let linked = on_event(InstallEvent::LinkingDefault(report))
+        .and_then(|()| activate_default(plan, home, default_io));
+    let backup = match linked {
         Ok(backup) => backup,
         Err(error) => return Err(pending.fail_and_rollback(error)),
     };

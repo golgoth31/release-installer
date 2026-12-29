@@ -122,7 +122,6 @@ fn cli_uses_colors_when_color_output_is_forced() {
         .command()
         .arg("list")
         .env("CLICOLOR_FORCE", "1")
-        .env_remove("NO_COLOR")
         .assert()
         .success()
         .stdout("\u{1b}[1;94mAvailable releases\u{1b}[0m\n\u{1b}[96m» hugo\u{1b}[0m\n\n")

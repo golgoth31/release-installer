@@ -174,24 +174,22 @@ async fn run_with_api_base_io(
                 force: args.force,
             };
             let progress = output.progress();
-            let report = crate::install::install_with_report_with_progress(
+            let report = crate::install::install_with_report(
                 &mut release,
                 &options,
                 &home,
                 Some(&progress),
                 |event| {
-                    match event {
-                        crate::install::InstallEvent::Start(report) => {
-                            output.write(&install_start_output(report))?
-                        }
+                    let text = match event {
+                        crate::install::InstallEvent::Start(report) => install_start_output(report),
                         crate::install::InstallEvent::FileSaved(report) => {
-                            output.write(&install_file_saved_output(report))?
+                            install_file_saved_output(report)
                         }
                         crate::install::InstallEvent::LinkingDefault(report) => {
-                            output.write(&install_default_link_output(report))?
+                            install_default_link_output(report)
                         }
-                    }
-                    Ok(())
+                    };
+                    Ok(output.write(&text)?)
                 },
             )
             .await?;
@@ -247,7 +245,7 @@ async fn run_with_api_base_io(
             let client = crate::network::client()?;
             output.write("Updating reference definitions\n")?;
             let progress = output.progress();
-            crate::update::update_definitions_with_progress(
+            crate::update::update_definitions(
                 &client,
                 &config,
                 LocalDefinitions::Discard,
@@ -522,13 +520,8 @@ async fn init(
     output.write("✓ Done\n  Downloading references\n")?;
     let client = crate::network::client()?;
     let progress = output.progress();
-    crate::update::update_definitions_with_progress(
-        &client,
-        config,
-        LocalDefinitions::Keep,
-        Some(&progress),
-    )
-    .await?;
+    crate::update::update_definitions(&client, config, LocalDefinitions::Keep, Some(&progress))
+        .await?;
     Ok(())
 }
 
@@ -545,6 +538,7 @@ mod tests {
     use crate::config::Config;
     use crate::definitions::Reference;
     use crate::output::Output;
+    use crate::update::tests::definitions_archive;
 
     struct TestContext {
         _temp: tempfile::TempDir,
@@ -634,6 +628,26 @@ mod tests {
     }
 
     impl TestContext {
+        /// Serves a definitions archive and points the configuration at it.
+        async fn serve_definitions<'a>(
+            &self,
+            server: &'a httpmock::MockServer,
+        ) -> httpmock::Mock<'a> {
+            let reference = include_bytes!("../tests/fixtures/reference.yaml");
+            let archive = definitions_archive(&[("hugo.yaml", &reference[..])]);
+            let mock = server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::GET)
+                        .path("/releases/download/latest/ri-releases-definitions.tar.gz");
+                    then.status(200).body(archive);
+                })
+                .await;
+            let mut config = Config::load(Some(&self.config_path), &self.home).unwrap();
+            config.references.repo = server.base_url();
+            std::fs::write(&self.config_path, serde_yaml::to_string(&config).unwrap()).unwrap();
+            mock
+        }
+
         fn new() -> Self {
             let temp = tempfile::tempdir().unwrap();
             let config = Config::defaults(temp.path());
@@ -741,32 +755,8 @@ mod tests {
     #[tokio::test]
     async fn init_renders_download_progress_on_terminal_output() {
         let server = httpmock::MockServer::start_async().await;
-        let reference = include_bytes!("../tests/fixtures/reference.yaml");
-        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        let mut builder = tar::Builder::new(encoder);
-        let mut header = tar::Header::new_gnu();
-        header.set_size(reference.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, "hugo.yaml", &reference[..])
-            .unwrap();
-        let archive = builder.into_inner().unwrap().finish().unwrap();
-        let mock = server
-            .mock_async(|when, then| {
-                when.method(httpmock::Method::GET)
-                    .path("/releases/download/latest/ri-releases-definitions.tar.gz");
-                then.status(200).body(archive);
-            })
-            .await;
         let context = TestContext::new();
-        let mut config = Config::load(Some(&context.config_path), &context.home).unwrap();
-        config.references.repo = server.base_url();
-        std::fs::write(
-            &context.config_path,
-            serde_yaml::to_string(&config).unwrap(),
-        )
-        .unwrap();
+        let mock = context.serve_definitions(&server).await;
         let cli = Cli {
             config: Some(context.config_path.clone()),
             debug: false,
@@ -788,34 +778,11 @@ mod tests {
     #[tokio::test]
     async fn install_renders_download_progress_on_terminal_output() {
         let server = httpmock::MockServer::start_async().await;
-        let mock = server
-            .mock_async(|when, then| {
-                when.method(httpmock::Method::GET)
-                    .path("/v1/hugo_v1_linux_amd64");
-                then.status(200).body("12345678");
-            })
-            .await;
         let context = TestContext::new();
-        context.write_reference("hugo", "gohugoio", "hugo");
-        let reference_path = context.references_dir.join("hugo.yaml");
-        let mut reference: Reference =
-            serde_yaml::from_str(&std::fs::read_to_string(&reference_path).unwrap()).unwrap();
-        reference.spec.file.url = format!("{}/{{{{ .Version }}}}", server.base_url());
-        reference.spec.checksum.check = false;
-        std::fs::write(reference_path, serde_yaml::to_string(&reference).unwrap()).unwrap();
         let cli = Cli {
             config: Some(context.config_path.clone()),
             debug: false,
-            command: Commands::Install(InstallArgs {
-                release: "hugo".to_owned(),
-                version: "v1".to_owned(),
-                api_version: "install/v1".to_owned(),
-                os: "linux".to_owned(),
-                arch: "amd64".to_owned(),
-                path: Some(context.home.join("bin")),
-                default: false,
-                force: false,
-            }),
+            command: Commands::Install(serve_hugo(&server, &context).await),
         };
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let activated = Arc::new(Mutex::new(None));
@@ -837,7 +804,6 @@ mod tests {
         assert!(rendered.contains("\r\u{1b}[K["), "{rendered:?}");
         assert!(rendered.contains("100.0%"), "{rendered:?}");
         assert_eq!(*activated.lock().unwrap(), Some(false));
-        mock.assert_async().await;
     }
 
     #[tokio::test]
@@ -926,32 +892,8 @@ mod tests {
                     .json_body(serde_json::json!([{ "tag_name": latest }]));
             })
             .await;
-        let reference = include_bytes!("../tests/fixtures/reference.yaml");
-        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-        let mut builder = tar::Builder::new(encoder);
-        let mut header = tar::Header::new_gnu();
-        header.set_size(reference.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, "hugo.yaml", &reference[..])
-            .unwrap();
-        let archive = builder.into_inner().unwrap().finish().unwrap();
-        let download = server
-            .mock_async(|when, then| {
-                when.method(httpmock::Method::GET)
-                    .path("/releases/download/latest/ri-releases-definitions.tar.gz");
-                then.status(200).body(archive);
-            })
-            .await;
         let context = TestContext::new();
-        let mut config = Config::load(Some(&context.config_path), &context.home).unwrap();
-        config.references.repo = server.base_url();
-        std::fs::write(
-            &context.config_path,
-            serde_yaml::to_string(&config).unwrap(),
-        )
-        .unwrap();
+        let download = context.serve_definitions(&server).await;
         let cli = Cli {
             config: Some(context.config_path.clone()),
             debug: false,

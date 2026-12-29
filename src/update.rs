@@ -12,7 +12,7 @@ use crate::build_info::BUILD;
 use crate::config::Config;
 use crate::definitions::{definition_name, load_installed, myself_reference, parse_reference};
 use crate::fsutil::{cleanup_directories, existing_metadata, expand_home, remove_tree, rename};
-use crate::install::{InstallOptions, install_checked_with_progress};
+use crate::install::{InstallOptions, install_checked};
 use crate::platform::{host_arch, host_os};
 use crate::release::{Release, default_link_path, versioned_binary_path};
 use crate::{Error, Result, network, output::Progress};
@@ -111,7 +111,7 @@ where
         };
         on_event(UpdateEvent::Updating { latest: &latest })?;
         // Checking the staged binary keeps a release that cannot run from replacing this one.
-        let installed = install_checked_with_progress(
+        let installed = install_checked(
             &mut release,
             &install_options,
             home,
@@ -128,7 +128,7 @@ where
     }
 
     on_event(UpdateEvent::UpToDate)?;
-    update_definitions_with_progress(client, config, LocalDefinitions::Discard, progress).await?;
+    update_definitions(client, config, LocalDefinitions::Discard, progress).await?;
     on_event(UpdateEvent::DefinitionsUpdated)
 }
 
@@ -272,7 +272,7 @@ pub(crate) enum LocalDefinitions {
     Discard,
 }
 
-pub(crate) async fn update_definitions_with_progress(
+pub(crate) async fn update_definitions(
     client: &reqwest::Client,
     config: &Config,
     local: LocalDefinitions,
@@ -435,7 +435,7 @@ fn persistent_backup_path(transaction: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
@@ -456,7 +456,7 @@ mod tests {
     use crate::release::Release;
     use crate::{Error, Result};
 
-    fn definitions_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn definitions_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let encoder = GzEncoder::new(Vec::new(), Compression::default());
         let mut builder = tar::Builder::new(encoder);
         for (name, contents) in entries {

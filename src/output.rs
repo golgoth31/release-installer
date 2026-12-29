@@ -24,17 +24,13 @@ pub struct Output {
 struct State {
     destination: Destination,
     color: bool,
-    progress: ProgressState,
+    progress_enabled: bool,
+    bar: Bar,
 }
 
 enum Destination {
     Buffer(Vec<u8>),
     Writer(Box<dyn Write + Send>),
-}
-
-struct ProgressState {
-    enabled: bool,
-    bar: Bar,
 }
 
 /// The downloads sharing the current bar; reset when the last one ends.
@@ -74,10 +70,8 @@ impl Output {
             state: Arc::new(Mutex::new(State {
                 destination,
                 color,
-                progress: ProgressState {
-                    enabled: progress,
-                    bar: Bar::default(),
-                },
+                progress_enabled: progress,
+                bar: Bar::default(),
             })),
         }
     }
@@ -98,7 +92,7 @@ impl Output {
             text.to_owned()
         };
         // Do not append to a visible bar. Its next update draws it again.
-        if state.progress.bar.total > 0 {
+        if state.bar.total > 0 {
             rendered.insert_str(0, CLEAR_LINE);
         }
         write_destination(&mut state.destination, rendered.as_bytes()).map_err(stdout_error)
@@ -160,7 +154,7 @@ impl ProgressGuard {
     /// Adds newly downloaded bytes.
     pub fn advance(&self, bytes: u64) {
         let mut state = self.progress.output.lock();
-        let bar = &mut state.progress.bar;
+        let bar = &mut state.bar;
         bar.current = bar.current.saturating_add(bytes);
         if bar
             .last_update
@@ -176,7 +170,7 @@ impl ProgressGuard {
 impl Drop for ProgressGuard {
     fn drop(&mut self) {
         let mut state = self.progress.output.lock();
-        let bar = &mut state.progress.bar;
+        let bar = &mut state.bar;
         bar.active -= 1;
         // A batch that never got a download has nothing to draw.
         let mut rendered = (bar.total > 0).then(|| render_progress(bar.current, bar.total));
@@ -208,10 +202,10 @@ impl Progress {
 
     fn register(&self, total: u64) -> Option<ProgressGuard> {
         let mut state = self.output.lock();
-        if !state.progress.enabled {
+        if !state.progress_enabled {
             return None;
         }
-        let bar = &mut state.progress.bar;
+        let bar = &mut state.bar;
         bar.active += 1;
         if total > 0 {
             bar.total = bar.total.saturating_add(total);
@@ -226,11 +220,11 @@ impl Progress {
 }
 
 fn draw(state: &mut State, rendered: &str) {
-    if !state.progress.enabled {
+    if !state.progress_enabled {
         return;
     }
     if let Err(error) = write_destination(&mut state.destination, rendered.as_bytes()) {
-        state.progress.enabled = false;
+        state.progress_enabled = false;
         log::warn!("progress display disabled: {error}");
     }
 }
@@ -264,16 +258,9 @@ fn color_enabled(var: impl Fn(&str) -> Option<OsString>, terminal: bool) -> bool
 fn colorize(text: &str) -> String {
     let mut rendered = String::with_capacity(text.len());
     for segment in text.split_inclusive('\n') {
-        let line = segment.strip_suffix('\n').unwrap_or(segment);
-        let (line, ending) = if let Some(line) = line.strip_suffix('\r') {
-            (line, "\r\n")
-        } else if segment.ends_with('\n') {
-            (line, "\n")
-        } else {
-            (line, "")
-        };
+        let line = segment.trim_end_matches(['\r', '\n']);
         rendered.push_str(&colorize_line(line));
-        rendered.push_str(ending);
+        rendered.push_str(&segment[line.len()..]);
     }
     rendered
 }
