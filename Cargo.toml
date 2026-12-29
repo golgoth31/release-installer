@@ -12,7 +12,7 @@ gtmpl-ng = { version = "1.0.0", features = ["helm-functions"] }
 hex = "0.4.3"
 log = "0.4.35"
 quick-xml = "0.43.0"
-reqwest = { version = "0.13", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 serde_yaml = "0.9.34"
