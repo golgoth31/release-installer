@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.3.1](https://github.com/golgoth31/release-installer/compare/v2.3.0...v2.3.1) (2026-12-29)
+
+
+### Bug Fixes
+
+* **output:** restore colors and download progress ([#98](https://github.com/golgoth31/release-installer/issues/98)) ([887c620](https://github.com/golgoth31/release-installer/commit/887c620521c5156a8675ab0f1104c71401084c38))
+
 ## [2.3.0](https://github.com/golgoth31/release-installer/compare/v2.2.1...v2.3.0) (2026-12-29)
 
 
