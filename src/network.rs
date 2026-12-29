@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use crate::{Error, Result};
 
+pub(crate) const GITHUB_API_BASE: &str = "https://api.github.com";
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -30,7 +31,7 @@ pub async fn download(client: &reqwest::Client, url: &str, destination: &Path) -
         .await?
         .error_for_status()?;
 
-    tokio::fs::create_dir_all(parent).await?;
+    std::fs::create_dir_all(parent)?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
     while let Some(chunk) = response
         .chunk()
@@ -39,11 +40,7 @@ pub async fn download(client: &reqwest::Client, url: &str, destination: &Path) -
     {
         temporary.write_all(&chunk)?;
     }
-    temporary.as_file().sync_all()?;
-    temporary
-        .persist(destination)
-        .map_err(|error| Error::Io(error.error))?;
-    Ok(())
+    crate::fsutil::persist(temporary, destination, None)
 }
 
 pub async fn github_versions_at(

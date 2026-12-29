@@ -1,9 +1,12 @@
-use std::io::Write;
+mod common;
+
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use clap::Parser;
+use common::archives::{OdcEntry, REGULAR_FILE, odc_cpio, xar_package};
+use common::definitions_archive;
 use predicates::prelude::*;
 use ri::config::Config;
 use ri::definitions::{Reference, load_installed};
@@ -584,7 +587,7 @@ async fn non_symlink_at_the_default_link_is_refused() {
 #[tokio::test]
 async fn archive_mode_installs_the_selected_binary() {
     let server = httpmock::MockServer::start_async().await;
-    let archive = tar_gz_with_binary(b"archived-binary");
+    let archive = definitions_archive(&[("./hugo", b"archived-binary".as_slice())]);
     let mock = server
         .mock_async(|when, then| {
             when.method(httpmock::Method::GET)
@@ -613,7 +616,13 @@ async fn archive_mode_installs_the_selected_binary() {
 #[tokio::test]
 async fn pkg_mode_installs_the_binary_from_a_local_xar_odc_http_fixture() {
     let server = httpmock::MockServer::start_async().await;
-    let package = xar_odc_with_binary(b"package-binary");
+    let payload = odc_cpio(&[OdcEntry {
+        name: "nested/hugo",
+        content: b"package-binary",
+        mode: REGULAR_FILE,
+    }]);
+    let length = payload.len() as u64;
+    let package = xar_package(&payload, 0, length, length, "application/octet-stream");
     let mock = server
         .mock_async(|when, then| {
             when.method(httpmock::Method::GET)
@@ -775,17 +784,6 @@ fn install_cli_requires_a_version() {
         .failure()
         .stderr(predicate::str::contains("--version"))
         .stderr(predicate::str::contains("required"));
-}
-
-#[test]
-fn failed_copy_preserves_the_existing_destination() {
-    let dir = tempfile::tempdir().unwrap();
-    let source = dir.path().join("missing-source");
-    let destination = dir.path().join("installed-binary");
-    std::fs::write(&destination, b"known-good-binary").unwrap();
-
-    assert!(ri::fsutil::copy_atomic(&source, &destination, 0o600).is_err());
-    assert_eq!(std::fs::read(&destination).unwrap(), b"known-good-binary");
 }
 
 #[tokio::test]
@@ -1043,71 +1041,4 @@ fn assert_no_transaction_artifacts(install_dir: &Path) {
         leftovers.is_empty(),
         "transaction artifacts remain: {leftovers:?}"
     );
-}
-
-fn tar_gz_with_binary(contents: &[u8]) -> Vec<u8> {
-    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    let mut builder = tar::Builder::new(encoder);
-    let mut header = tar::Header::new_gnu();
-    header.set_entry_type(tar::EntryType::Regular);
-    header.set_mode(0o750);
-    header.set_size(contents.len() as u64);
-    header.set_cksum();
-    builder
-        .append_data(&mut header, "./hugo", contents)
-        .unwrap();
-    builder.into_inner().unwrap().finish().unwrap()
-}
-
-fn xar_odc_with_binary(contents: &[u8]) -> Vec<u8> {
-    let mut payload = Vec::new();
-    write_odc_entry(&mut payload, "nested/hugo", contents, 0o100750);
-    write_odc_entry(&mut payload, "TRAILER!!!", b"", 0);
-
-    let toc = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-         <xar><toc><file id=\"1\"><data>\
-         <encoding style=\"application/octet-stream\"/>\
-         <length>{0}</length><offset>0</offset><size>{0}</size>\
-         </data><name>Payload</name><type>file</type></file></toc></xar>",
-        payload.len()
-    );
-    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder.write_all(toc.as_bytes()).unwrap();
-    let compressed_toc = encoder.finish().unwrap();
-
-    let mut package = Vec::new();
-    package.extend_from_slice(b"xar!");
-    package.extend_from_slice(&28u16.to_be_bytes());
-    package.extend_from_slice(&1u16.to_be_bytes());
-    package.extend_from_slice(&(compressed_toc.len() as u64).to_be_bytes());
-    package.extend_from_slice(&(toc.len() as u64).to_be_bytes());
-    package.extend_from_slice(&0u32.to_be_bytes());
-    package.extend_from_slice(&compressed_toc);
-    package.extend_from_slice(&payload);
-    package
-}
-
-fn write_odc_entry(buffer: &mut Vec<u8>, name: &str, contents: &[u8], mode: u32) {
-    let mut name_with_nul = name.as_bytes().to_vec();
-    name_with_nul.push(0);
-    let header_start = buffer.len();
-    buffer.extend_from_slice(b"070707");
-    buffer.extend_from_slice(octal(0, 6).as_bytes());
-    buffer.extend_from_slice(octal(0, 6).as_bytes());
-    buffer.extend_from_slice(octal(u64::from(mode), 6).as_bytes());
-    buffer.extend_from_slice(octal(0, 6).as_bytes());
-    buffer.extend_from_slice(octal(0, 6).as_bytes());
-    buffer.extend_from_slice(octal(1, 6).as_bytes());
-    buffer.extend_from_slice(octal(0, 6).as_bytes());
-    buffer.extend_from_slice(octal(0, 11).as_bytes());
-    buffer.extend_from_slice(octal(name_with_nul.len() as u64, 6).as_bytes());
-    buffer.extend_from_slice(octal(contents.len() as u64, 11).as_bytes());
-    assert_eq!(buffer.len() - header_start, 76);
-    buffer.extend_from_slice(&name_with_nul);
-    buffer.extend_from_slice(contents);
-}
-
-fn octal(value: u64, width: usize) -> String {
-    format!("{value:0width$o}", width = width)
 }

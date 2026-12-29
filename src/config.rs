@@ -158,7 +158,7 @@ impl Config {
                 state.display()
             ))
         })?;
-        crate::fsutil::ensure_within(state, relative).map_err(|error| {
+        crate::fsutil::ensure_relative(relative).map_err(|error| {
             Error::InvalidInput(format!(
                 "invalid state directory {}: {error}",
                 dir.display()

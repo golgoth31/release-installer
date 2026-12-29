@@ -11,7 +11,6 @@ use crate::release::Release;
 use crate::update::LocalDefinitions;
 use crate::{Error, Result};
 
-const GITHUB_API_BASE: &str = "https://api.github.com";
 const DEFINITIONS_UPDATED: &str = "Updating reference definitions\n✓ Done\n";
 
 #[derive(Debug, Parser)]
@@ -114,7 +113,7 @@ pub struct CleanArgs {
 }
 
 pub async fn run(cli: Cli) -> crate::Result<()> {
-    let output = run_with_api_base(cli, GITHUB_API_BASE).await?;
+    let output = run_with_api_base(cli, crate::network::GITHUB_API_BASE, None).await?;
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
     lock.write_all(output.as_bytes())?;
@@ -122,11 +121,7 @@ pub async fn run(cli: Cli) -> crate::Result<()> {
     Ok(())
 }
 
-async fn run_with_api_base(cli: Cli, api_base: &str) -> Result<String> {
-    run_with_api_base_inner(cli, api_base, None).await
-}
-
-async fn run_with_api_base_inner(
+async fn run_with_api_base(
     cli: Cli,
     api_base: &str,
     isolated_home: Option<&Path>,
@@ -169,7 +164,11 @@ async fn run_with_api_base_inner(
                 force: args.force,
             };
             let client = crate::network::client()?;
-            crate::update::update(&client, &config, &options, &home).await?;
+            let args = crate::update::reexec_args(cli.config.as_deref(), cli.debug);
+            crate::update::update(&client, &config, &options, &home, api_base, |binary| {
+                crate::update::reexec(binary, &args)
+            })
+            .await?;
             Ok(format!(
                 "\n» Current ri version: {}\nNo need to update ri binary\n{DEFINITIONS_UPDATED}",
                 crate::build_info::BUILD.version
@@ -423,7 +422,7 @@ async fn init(config: &Config, home: &Path, default_file: Option<&Path>) -> Resu
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Cli, Commands, ListArgs, run_with_api_base_inner};
+    use super::{Cli, Commands, ListArgs, run_with_api_base};
     use crate::config::Config;
     use crate::definitions::Reference;
 
@@ -502,7 +501,7 @@ mod tests {
         let context = TestContext::new();
         context.write_reference("hugo", "gohugoio", "hugo");
 
-        let output = run_with_api_base_inner(
+        let output = run_with_api_base(
             context.list_cli("hugo", 2),
             &server.base_url(),
             Some(&context.home),
@@ -527,7 +526,7 @@ mod tests {
         let context = TestContext::new();
         context.write_reference("empty", "owner", "empty");
 
-        let output = run_with_api_base_inner(
+        let output = run_with_api_base(
             context.list_cli("empty", 5),
             &server.base_url(),
             Some(&context.home),

@@ -1,4 +1,3 @@
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use ri::config::Config;
@@ -24,10 +23,16 @@ fn hugo_template_matches_the_go_behavior() {
 }
 
 #[test]
-fn parent_traversal_is_rejected() {
-    let base = tempfile::tempdir().unwrap();
-    assert!(ri::fsutil::ensure_within(base.path(), Path::new("../outside")).is_err());
-    assert!(ri::fsutil::ensure_within(base.path(), Path::new("/tmp/outside")).is_err());
+fn relative_paths_cannot_leave_their_base() {
+    for path in ["nested/./file", "./file", "file"] {
+        ri::fsutil::ensure_relative(Path::new(path)).unwrap();
+    }
+    for path in ["../outside", "nested/../../outside", "/tmp/outside"] {
+        assert!(
+            ri::fsutil::ensure_relative(Path::new(path)).is_err(),
+            "{path}"
+        );
+    }
 }
 
 #[test]
@@ -64,55 +69,6 @@ fn template_iterations_are_bounded() {
         ri::template::render("{{ range 10001 }}x{{ end }}", &test_spec()),
         Err(ri::Error::InvalidInput(_))
     ));
-}
-
-#[test]
-fn ensure_within_accepts_normal_paths_without_creating_them() {
-    let base = tempfile::tempdir().unwrap();
-
-    let result: ri::Result<()> = ri::fsutil::ensure_within(base.path(), Path::new("nested/./file"));
-    result.unwrap();
-
-    assert!(!base.path().join("nested").exists());
-}
-
-#[test]
-fn copy_atomic_copies_sets_mode_and_preserves_the_source() {
-    let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().join("base");
-    let parent = base.join("nested");
-    std::fs::create_dir_all(&parent).unwrap();
-    let source = temp.path().join("source");
-    let destination = parent.join("destination");
-    std::fs::write(&source, b"new contents").unwrap();
-    std::fs::write(&destination, b"old contents").unwrap();
-
-    let copy_atomic: fn(&Path, &Path, u32) -> ri::Result<()> = ri::fsutil::copy_atomic;
-    copy_atomic(&source, &destination, 0o640).unwrap();
-
-    assert_eq!(std::fs::read(&source).unwrap(), b"new contents");
-    assert_eq!(std::fs::read(&destination).unwrap(), b"new contents");
-    assert_eq!(
-        std::fs::metadata(&destination)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o640
-    );
-}
-
-#[test]
-fn copy_atomic_requires_the_caller_to_create_the_parent() {
-    let temp = tempfile::tempdir().unwrap();
-    let base = temp.path().join("base");
-    std::fs::create_dir(&base).unwrap();
-    let source = temp.path().join("source");
-    let destination = base.join("missing/file");
-    std::fs::write(&source, b"contents").unwrap();
-
-    assert!(ri::fsutil::copy_atomic(&source, &destination, 0o600).is_err());
-    assert!(!base.join("missing").exists());
 }
 
 #[test]

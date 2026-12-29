@@ -1,35 +1,29 @@
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use crate::definitions::InstalledRelease;
+use crate::fsutil::{
+    absolute_normal, cleanup_directories, ensure_absolute, ensure_parent_within, ensure_relative,
+    existing_metadata, remove_tree, rename,
+};
 use crate::release::{Release, default_link_path, versioned_binary_path};
 use crate::{Error, Result};
 
 pub fn remove(release: &Release, purge: bool) -> Result<()> {
-    remove_with_rename(release, purge, |from, to| std::fs::rename(from, to))
+    remove_all(std::slice::from_ref(release), purge)
 }
 
 pub(crate) fn remove_all(releases: &[Release], purge: bool) -> Result<()> {
-    remove_all_with_rename(releases, purge, |from, to| std::fs::rename(from, to))
-}
-
-fn remove_with_rename<F>(release: &Release, purge: bool, rename: F) -> Result<()>
-where
-    F: FnMut(&Path, &Path) -> std::io::Result<()>,
-{
-    remove_all_with_rename(std::slice::from_ref(release), purge, rename)
+    remove_all_with_rename(releases, purge, rename)
 }
 
 fn remove_all_with_rename<F>(releases: &[Release], purge: bool, mut rename: F) -> Result<()>
 where
     F: FnMut(&Path, &Path) -> std::io::Result<()>,
 {
-    let targets: Vec<RemovalTarget> = releases
-        .iter()
-        .map(|release| RemovalPlan::new(release, purge))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flat_map(|plan| plan.targets)
-        .collect();
+    let mut targets = Vec::new();
+    for release in releases {
+        targets.extend(removal_targets(release, purge)?);
+    }
     let mut transaction = RemovalTransaction::new(targets)?;
     for index in 0..transaction.files.len() {
         if let Err(error) = transaction.stage(index, &mut rename) {
@@ -39,67 +33,60 @@ where
     transaction.commit()
 }
 
-struct RemovalPlan {
-    targets: Vec<RemovalTarget>,
-}
+/// Checks everything that a removal needs before any file is touched.
+fn removal_targets(release: &Release, purge: bool) -> Result<Vec<RemovalTarget>> {
+    let installed = release.load_manifest()?;
+    validate_manifest(release, &installed)?;
+    ensure_absolute(&release.paths.install_dir)?;
 
-impl RemovalPlan {
-    fn new(release: &Release, purge: bool) -> Result<Self> {
-        let installed = release.load_manifest()?;
-        validate_manifest(release, &installed)?;
-        validate_absolute_base(&release.paths.install_dir)?;
+    let binary_name =
+        crate::template::render(&release.reference.spec.file.binary, &installed.spec)?;
+    if binary_name != installed.spec.binary {
+        return Err(Error::InvalidInput(
+            "reference binary does not match the manifest".to_owned(),
+        ));
+    }
 
-        let binary_name =
-            crate::template::render(&release.reference.spec.file.binary, &installed.spec)?;
-        if binary_name != installed.spec.binary {
-            return Err(Error::InvalidInput(
-                "reference binary does not match the manifest".to_owned(),
-            ));
-        }
+    let link_base = PathBuf::from(&installed.spec.path);
+    ensure_absolute(&link_base)?;
+    let link_name = crate::template::render(&release.reference.spec.file.link, &installed.spec)?;
+    let binary = versioned_binary_path(
+        &link_base,
+        &binary_name,
+        &link_name,
+        &installed.spec.version,
+    )?;
+    let link = default_link_path(&link_base, &binary_name, &link_name)?;
 
-        let link_base = PathBuf::from(&installed.spec.path);
-        validate_absolute_base(&link_base)?;
-        let link_name =
-            crate::template::render(&release.reference.spec.file.link, &installed.spec)?;
-        let binary = versioned_binary_path(
-            &link_base,
-            &binary_name,
-            &link_name,
-            &installed.spec.version,
-        )?;
-        let link = default_link_path(&link_base, &binary_name, &link_name)?;
+    let is_default = release.default_version()?.as_deref() == Some(installed.spec.version.as_str());
+    if is_default && !purge {
+        return Err(Error::InvalidInput("release is default".to_owned()));
+    }
+    let purge_default = is_default && purge;
 
-        let is_default =
-            release.default_version()?.as_deref() == Some(installed.spec.version.as_str());
-        if is_default && !purge {
-            return Err(Error::InvalidInput("release is default".to_owned()));
-        }
-        let purge_default = is_default && purge;
-
-        let mut targets = Vec::new();
-        add_target(&mut targets, &binary, &link_base, true)?;
-        if purge_default {
-            // The user may already have deleted the link, as with the binary.
-            add_target(&mut targets, &link, &link_base, true)?;
-            add_target(
-                &mut targets,
-                &release.paths.default_file,
-                &release.paths.install_dir,
-                false,
-            )?;
-        }
+    let mut targets = Vec::new();
+    add_target(&mut targets, &binary, &link_base, true)?;
+    if purge_default {
+        // The user may already have deleted the link, as with the binary.
+        add_target(&mut targets, &link, &link_base, true)?;
         add_target(
             &mut targets,
-            &release.paths.version_file,
+            &release.paths.default_file,
             &release.paths.install_dir,
             false,
         )?;
-        if purge_default && targets.iter().any(|target| target.path == link) {
-            ensure_managed_link(&link, &binary)?;
-        }
-
-        Ok(Self { targets })
     }
+    add_target(
+        &mut targets,
+        &release.paths.version_file,
+        &release.paths.install_dir,
+        false,
+    )?;
+    if purge_default && targets.iter().any(|target| target.path == link) {
+        ensure_managed_link(&link, &binary)?;
+    }
+
+    Ok(targets)
 }
 
 struct RemovalTarget {
@@ -113,14 +100,12 @@ fn add_target(
     root: &Path,
     missing_ok: bool,
 ) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_dir() {
-                return Err(Error::InvalidInput(format!(
-                    "removal destination is a directory: {}",
-                    path.display()
-                )));
-            }
+    match existing_metadata(path)? {
+        Some(metadata) if metadata.is_dir() => Err(Error::InvalidInput(format!(
+            "removal destination is a directory: {}",
+            path.display()
+        ))),
+        Some(_) => {
             ensure_contained(root, path)?;
             log::debug!("removing {}", path.display());
             targets.push(RemovalTarget {
@@ -129,11 +114,8 @@ fn add_target(
             });
             Ok(())
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && missing_ok => {
-            ensure_missing_target_contained(root, path)?;
-            Ok(())
-        }
-        Err(error) => Err(Error::Io(error)),
+        None if missing_ok => ensure_missing_target_contained(root, path),
+        None => Err(Error::Io(std::io::ErrorKind::NotFound.into()).at(path)),
     }
 }
 
@@ -141,34 +123,19 @@ fn ensure_missing_target_contained(root: &Path, path: &Path) -> Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
     };
-    match std::fs::symlink_metadata(parent) {
-        Ok(_) => ensure_contained(root, path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(Error::Io(error)),
+    if existing_metadata(parent)?.is_some() {
+        ensure_contained(root, path)?;
     }
+    Ok(())
 }
 
 fn ensure_contained(root: &Path, path: &Path) -> Result<()> {
-    validate_absolute_base(root)?;
+    ensure_absolute(root)?;
     let relative = path
         .strip_prefix(root)
         .map_err(|_| Error::InvalidInput(format!("path escapes base: {}", path.display())))?;
-    crate::fsutil::ensure_within(root, relative)?;
-    let parent = path.parent().ok_or_else(|| {
-        Error::InvalidInput(format!(
-            "removal destination has no parent: {}",
-            path.display()
-        ))
-    })?;
-    let canonical_root = root.canonicalize()?;
-    let canonical_parent = parent.canonicalize()?;
-    if !canonical_parent.starts_with(&canonical_root) {
-        return Err(Error::InvalidInput(format!(
-            "path escapes base: {}",
-            path.display()
-        )));
-    }
-    Ok(())
+    ensure_relative(relative)?;
+    ensure_parent_within(root, path)
 }
 
 struct StagedFile {
@@ -227,26 +194,25 @@ impl RemovalTransaction {
     }
 
     fn commit(self) -> Result<()> {
-        self.commit_with_cleanup(|path| std::fs::remove_dir_all(path))
+        self.commit_with_cleanup(remove_tree)
     }
 
     fn commit_with_cleanup<F>(mut self, mut cleanup: F) -> Result<()>
     where
         F: FnMut(&Path) -> std::io::Result<()>,
     {
-        self.cleanup_with(&mut cleanup)
-            .map_err(|error| Error::Committed(Box::new(error)))
+        self.cleanup_with(&mut cleanup).map_err(Error::committed)
     }
 
     fn cleanup(&mut self) -> Result<()> {
-        self.cleanup_with(&mut |path| std::fs::remove_dir_all(path))
+        self.cleanup_with(&mut remove_tree)
     }
 
     fn cleanup_with<F>(&mut self, cleanup: &mut F) -> Result<()>
     where
         F: FnMut(&Path) -> std::io::Result<()>,
     {
-        crate::fsutil::cleanup_directories(
+        cleanup_directories(
             self.files.iter().map(|file| file.directory.as_path()),
             cleanup,
         )?;
@@ -319,19 +285,6 @@ fn validate_manifest(release: &Release, installed: &InstalledRelease) -> Result<
     Ok(())
 }
 
-fn validate_absolute_base(base: &Path) -> Result<()> {
-    if !base.is_absolute() {
-        return Err(Error::InvalidInput(format!(
-            "path must be absolute: {}",
-            base.display()
-        )));
-    }
-    let relative = base
-        .strip_prefix(Path::new("/"))
-        .map_err(|_| Error::InvalidInput(format!("path must be absolute: {}", base.display())))?;
-    crate::fsutil::ensure_within(Path::new("/"), relative)
-}
-
 fn ensure_managed_link(link: &Path, binary: &Path) -> Result<()> {
     let metadata = std::fs::symlink_metadata(link)?;
     if !metadata.file_type().is_symlink() {
@@ -351,36 +304,11 @@ fn unmanaged_link(link: &Path) -> Error {
     Error::InvalidInput(format!("unmanaged default link: {}", link.display()))
 }
 
-fn absolute_normal(path: &Path) -> Result<PathBuf> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(path)
-    };
-    let mut normalized = PathBuf::new();
-    for component in absolute.components() {
-        match component {
-            Component::RootDir => normalized.push(Path::new("/")),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !normalized.pop() {
-                    return Err(Error::InvalidInput("path escapes root".to_owned()));
-                }
-            }
-            Component::Normal(value) => normalized.push(value),
-            Component::Prefix(_) => {
-                return Err(Error::InvalidInput("unsafe path prefix".to_owned()));
-            }
-        }
-    }
-    Ok(normalized)
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{RemovalTarget, RemovalTransaction, remove_all_with_rename, remove_with_rename};
+    use super::{RemovalTarget, RemovalTransaction, remove_all_with_rename};
     use crate::config::Config;
     use crate::definitions::Reference;
     use crate::release::Release;
@@ -486,7 +414,7 @@ mod tests {
             let release = fixture.release();
             let mut calls = 0;
 
-            let result = remove_with_rename(&release, true, |from: &Path, to: &Path| {
+            let result = remove_all_with_rename(&[release], true, |from: &Path, to: &Path| {
                 calls += 1;
                 if calls == fail_at {
                     Err(std::io::Error::other("injected late removal failure"))
@@ -661,7 +589,7 @@ mod tests {
         let mut calls = 0;
 
         // The binary is staged, staging the link fails, and so does restoring the binary.
-        let error = remove_with_rename(&fixture.release(), true, |from: &Path, to: &Path| {
+        let error = remove_all_with_rename(&[fixture.release()], true, |from: &Path, to: &Path| {
             calls += 1;
             if calls == 1 {
                 std::fs::rename(from, to)

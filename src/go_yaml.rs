@@ -55,27 +55,8 @@ fn emit_map(
         output.push_str(&" ".repeat(indentation));
         output.push_str(&string_scalar(key, indentation, style)?);
         output.push(':');
-        if is_block(value) {
-            output.push('\n');
-            match value {
-                Value::Object(child) => {
-                    emit_map(child, indentation + style.indentation(), style, output)?;
-                }
-                Value::Array(items) => {
-                    emit_sequence(
-                        items,
-                        style.sequence_indentation(indentation),
-                        style,
-                        output,
-                    )?;
-                }
-                _ => unreachable!("block value was not a map or sequence"),
-            }
-        } else {
-            output.push(' ');
-            output.push_str(&scalar(value, indentation, style)?);
-            output.push('\n');
-        }
+        let sequence_indentation = style.sequence_indentation(indentation);
+        emit_nested(value, indentation, sequence_indentation, style, output)?;
     }
     Ok(())
 }
@@ -89,31 +70,35 @@ fn emit_sequence(
     for value in items {
         output.push_str(&" ".repeat(indentation));
         output.push('-');
-        if is_block(value) {
-            output.push('\n');
-            match value {
-                Value::Object(child) => {
-                    emit_map(child, indentation + style.indentation(), style, output)?;
-                }
-                Value::Array(child) => {
-                    emit_sequence(child, indentation + style.indentation(), style, output)?;
-                }
-                _ => unreachable!("block value was not a map or sequence"),
-            }
-        } else {
-            output.push(' ');
-            output.push_str(&scalar(value, indentation, style)?);
-            output.push('\n');
-        }
+        let sequence_indentation = indentation + style.indentation();
+        emit_nested(value, indentation, sequence_indentation, style, output)?;
     }
     Ok(())
 }
 
-fn is_block(value: &Value) -> bool {
+/// Emits a value after its `key:` or `-` marker.
+fn emit_nested(
+    value: &Value,
+    indentation: usize,
+    sequence_indentation: usize,
+    style: Style,
+    output: &mut String,
+) -> Result<()> {
     match value {
-        Value::Object(map) => !map.is_empty(),
-        Value::Array(items) => !items.is_empty(),
-        _ => false,
+        Value::Object(map) if !map.is_empty() => {
+            output.push('\n');
+            emit_map(map, indentation + style.indentation(), style, output)
+        }
+        Value::Array(items) if !items.is_empty() => {
+            output.push('\n');
+            emit_sequence(items, sequence_indentation, style, output)
+        }
+        _ => {
+            output.push(' ');
+            output.push_str(&scalar(value, indentation, style)?);
+            output.push('\n');
+            Ok(())
+        }
     }
 }
 
@@ -285,22 +270,24 @@ fn resolve_go_integer(value: &str) -> GoIntegerResolution {
     }
 }
 
+fn without_sign(value: &str) -> &str {
+    value.strip_prefix(['+', '-']).unwrap_or(value)
+}
+
+fn all_digits(value: &str) -> bool {
+    value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
 fn looks_yaml_float(value: &str) -> Option<f64> {
-    let unsigned = value
-        .strip_prefix('+')
-        .or_else(|| value.strip_prefix('-'))
-        .unwrap_or(value);
+    let unsigned = without_sign(value);
     let (mantissa, exponent) = unsigned
         .split_once(['e', 'E'])
         .map_or((unsigned, None), |(mantissa, exponent)| {
             (mantissa, Some(exponent))
         });
     if let Some(exponent) = exponent {
-        let digits = exponent
-            .strip_prefix('+')
-            .or_else(|| exponent.strip_prefix('-'))
-            .unwrap_or(exponent);
-        if digits.is_empty() || !digits.chars().all(|character| character.is_ascii_digit()) {
+        let digits = without_sign(exponent);
+        if digits.is_empty() || !all_digits(digits) {
             return None;
         }
     }
@@ -312,23 +299,18 @@ fn looks_yaml_float(value: &str) -> Option<f64> {
     let valid_whole = if whole.is_empty() {
         fraction.is_some()
     } else {
-        whole.chars().all(|character| character.is_ascii_digit())
+        all_digits(whole)
     };
-    let valid_fraction = fraction.is_none_or(|part| {
-        part.chars().all(|character| character.is_ascii_digit())
-            && (!whole.is_empty() || !part.is_empty())
-    });
-    if !valid_whole || !valid_fraction || (whole.is_empty() && fraction.is_none()) {
+    let valid_fraction =
+        fraction.is_none_or(|part| all_digits(part) && (!whole.is_empty() || !part.is_empty()));
+    if !valid_whole || !valid_fraction {
         return None;
     }
     value.parse::<f64>().ok()
 }
 
 fn looks_base60_float(value: &str) -> bool {
-    let unsigned = value
-        .strip_prefix('+')
-        .or_else(|| value.strip_prefix('-'))
-        .unwrap_or(value);
+    let unsigned = without_sign(value);
     let (whole, fraction) = unsigned
         .split_once('.')
         .map_or((unsigned, None), |(whole, fraction)| {
@@ -357,7 +339,7 @@ fn looks_base60_float(value: &str) -> bool {
         count += 1;
         if part.is_empty()
             || part.len() > 2
-            || !part.chars().all(|character| character.is_ascii_digit())
+            || !all_digits(part)
             || part.parse::<u8>().is_ok_and(|number| number > 59)
         {
             return false;

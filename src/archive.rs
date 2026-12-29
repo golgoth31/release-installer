@@ -1,6 +1,6 @@
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Seek};
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
@@ -9,7 +9,7 @@ use flate2::read::GzDecoder;
 
 use crate::{Error, Result, fsutil};
 
-const BINARY_MODE: u32 = 0o750;
+pub(crate) const BINARY_MODE: u32 = 0o750;
 const ODC_HEADER_SIZE: u64 = 76;
 const ODC_MAGIC: &[u8; 6] = b"070707";
 const ODC_TRAILER: &[u8] = b"TRAILER!!!";
@@ -23,22 +23,15 @@ const UNIX_REGULAR_FILE: u32 = 0o100000;
 pub fn extract_archive(archive: &Path, member: impl AsRef<Path>, destination: &Path) -> Result<()> {
     let member = normalized(member.as_ref());
     let mut file = File::open(archive)?;
-    let mut magic = [0_u8; 4];
-    let mut magic_len = 0;
-    while magic_len < magic.len() {
-        let read = file.read(&mut magic[magic_len..])?;
-        if read == 0 {
-            break;
-        }
-        magic_len += read;
-    }
+    let mut magic = Vec::new();
+    file.by_ref().take(4).read_to_end(&mut magic)?;
     file.rewind()?;
 
-    let is_zip = magic_len == magic.len()
-        && (magic.starts_with(b"PK\x03\x04")
-            || magic.starts_with(b"PK\x05\x06")
-            || magic.starts_with(b"PK\x07\x08"));
-    let is_gzip = magic_len >= 2 && magic.starts_with(&[0x1f, 0x8b]);
+    let is_zip = matches!(
+        magic.as_slice(),
+        b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08"
+    );
+    let is_gzip = magic.starts_with(&[0x1f, 0x8b]);
 
     if is_zip {
         extract_zip(file, &member, destination)
@@ -78,8 +71,7 @@ pub fn extract_pkg_file(package: &Path, file_name: &str, destination: &Path) -> 
 
 fn extract_zip(file: File, member: &Path, destination: &Path) -> Result<()> {
     let mut archive = zip::ZipArchive::new(file).map_err(archive_error)?;
-    let staging = tempfile::tempdir()?;
-    let mut selected = None;
+    let mut selected = Selected::new(member, destination)?;
 
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(archive_error)?;
@@ -98,18 +90,16 @@ fn extract_zip(file: File, member: &Path, destination: &Path) -> Result<()> {
             continue;
         }
 
-        let output = copy_to_staging(&mut entry, staging.path(), &path)?;
-        selected = Some(output);
+        selected.replace(&mut entry)?;
     }
 
-    write_selected(selected, member, destination)
+    selected.persist()
 }
 
 fn extract_tar_gz<R: Read>(reader: R, member: &Path, destination: &Path) -> Result<()> {
     let decoder = GzDecoder::new(reader);
     let mut archive = tar::Archive::new(decoder);
-    let staging = tempfile::tempdir()?;
-    let mut selected = None;
+    let mut selected = Selected::new(member, destination)?;
 
     for entry in archive.entries().map_err(archive_error)? {
         let mut entry = entry.map_err(archive_error)?;
@@ -124,14 +114,13 @@ fn extract_tar_gz<R: Read>(reader: R, member: &Path, destination: &Path) -> Resu
             continue;
         }
 
-        let output = copy_to_staging(&mut entry, staging.path(), &path)?;
-        selected = Some(output);
+        selected.replace(&mut entry)?;
     }
 
-    write_selected(selected, member, destination)
+    selected.persist()
 }
 
-fn validate_archive_path(path: &Path) -> Result<()> {
+pub(crate) fn validate_archive_path(path: &Path) -> Result<()> {
     let mut has_normal_component = false;
     for component in path.components() {
         match component {
@@ -148,16 +137,48 @@ fn validate_archive_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_to_staging<R: Read>(reader: &mut R, staging: &Path, path: &Path) -> Result<PathBuf> {
-    let output = staging.join(path);
-    let parent = output
-        .parent()
-        .ok_or_else(|| Error::Archive("archive entry has no parent".to_owned()))?;
-    std::fs::create_dir_all(parent)?;
-    let mut file = File::create(&output)?;
-    std::io::copy(reader, &mut file)?;
-    file.flush()?;
-    Ok(output)
+/// Collects the selected entry next to its destination, so that it is written only once.
+struct Selected<'a> {
+    member: &'a Path,
+    destination: &'a Path,
+    file: tempfile::NamedTempFile,
+    found: bool,
+}
+
+impl<'a> Selected<'a> {
+    fn new(member: &'a Path, destination: &'a Path) -> Result<Self> {
+        let parent = destination.parent().ok_or_else(|| {
+            Error::Archive(format!(
+                "extraction destination has no parent: {}",
+                destination.display()
+            ))
+        })?;
+        std::fs::create_dir_all(parent)?;
+        Ok(Self {
+            member,
+            destination,
+            file: tempfile::NamedTempFile::new_in(parent)?,
+            found: false,
+        })
+    }
+
+    fn replace(&mut self, entry: &mut impl Read) -> Result<()> {
+        self.file.as_file().set_len(0)?;
+        self.file.rewind()?;
+        std::io::copy(entry, &mut self.file)?;
+        self.found = true;
+        Ok(())
+    }
+
+    fn persist(self) -> Result<()> {
+        if !self.found {
+            return Err(Error::Archive(format!(
+                "file not found in archive: {}",
+                self.member.display()
+            )));
+        }
+        fsutil::persist(self.file, self.destination, Some(BINARY_MODE))
+    }
 }
 
 /// Drops `.` components, so that `./bin/tool` and `bin/tool` name the same entry.
@@ -165,20 +186,6 @@ fn normalized(path: &Path) -> PathBuf {
     path.components()
         .filter(|component| !matches!(component, Component::CurDir))
         .collect()
-}
-
-fn write_selected(selected: Option<PathBuf>, member: &Path, destination: &Path) -> Result<()> {
-    let selected = selected.ok_or_else(|| {
-        Error::Archive(format!("file not found in archive: {}", member.display()))
-    })?;
-    let parent = destination.parent().ok_or_else(|| {
-        Error::Archive(format!(
-            "extraction destination has no parent: {}",
-            destination.display()
-        ))
-    })?;
-    std::fs::create_dir_all(parent)?;
-    fsutil::copy_atomic(&selected, destination, BINARY_MODE)
 }
 
 fn decode_payload(payload: Vec<u8>) -> Result<Vec<u8>> {
@@ -291,7 +298,7 @@ fn missing_cpio_file(file_name: &str) -> Error {
     Error::Archive(format!("file not found in macOS package: {file_name}"))
 }
 
-fn archive_error(error: impl std::fmt::Display) -> Error {
+pub(crate) fn archive_error(error: impl std::fmt::Display) -> Error {
     Error::Archive(error.to_string())
 }
 

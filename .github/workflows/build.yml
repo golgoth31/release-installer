@@ -73,9 +73,17 @@ jobs:
           targets: ${{ matrix.target }}
       - name: Set build date
         run: echo "RI_BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
+      # Published binaries never come from a restored cache.
+      - name: Cache dependencies
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
       - name: Install cross
         if: ${{ matrix.cross }}
-        run: cargo install cross --locked
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cross@0.2.5
       - name: Build with Cargo
         if: ${{ !matrix.cross }}
         run: cargo build --release --locked --target "$TARGET"

@@ -7,7 +7,7 @@ use crate::definitions::{
     InstalledRelease, InstalledReleaseSpec, Metadata, Reference, load_installed, load_reference,
     myself_reference, validate_safe_definition_name,
 };
-use crate::fsutil::ensure_within;
+use crate::fsutil::ensure_relative;
 use crate::{Error, Result};
 
 fn effective_link_relative(binary_name: &str, link: &str) -> Result<PathBuf> {
@@ -16,7 +16,7 @@ fn effective_link_relative(binary_name: &str, link: &str) -> Result<PathBuf> {
     } else {
         PathBuf::from(link)
     };
-    ensure_within(Path::new("/"), &relative)?;
+    ensure_relative(&relative)?;
     Ok(relative)
 }
 
@@ -29,14 +29,12 @@ pub(crate) fn versioned_binary_path(
     let mut relative = effective_link_relative(binary_name, link)?.into_os_string();
     relative.push(format!("_{version}"));
     let relative = PathBuf::from(relative);
-    ensure_within(install_dir, &relative)?;
+    ensure_relative(&relative)?;
     Ok(install_dir.join(relative))
 }
 
 pub(crate) fn default_link_path(base: &Path, binary_name: &str, link: &str) -> Result<PathBuf> {
-    let relative = effective_link_relative(binary_name, link)?;
-    ensure_within(base, &relative)?;
-    Ok(base.join(relative))
+    Ok(base.join(effective_link_relative(binary_name, link)?))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,12 +44,40 @@ pub struct ReleasePaths {
     pub default_file: PathBuf,
 }
 
+impl ReleasePaths {
+    /// Versions are manifest paths relative to the release directory, because upstream tags
+    /// such as `kustomize/v5.0.0` contain slashes.
+    pub fn list_versions(&self) -> Result<Vec<String>> {
+        let mut versions = Vec::new();
+        if !self.install_dir.is_dir() {
+            return Ok(versions);
+        }
+        let entries = WalkDir::new(&self.install_dir)
+            .into_iter()
+            .filter_entry(|entry| !is_transaction_directory(entry));
+        for entry in entries {
+            let entry = entry.map_err(|error| Error::InvalidInput(error.to_string()))?;
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Ok(relative) = entry.path().strip_prefix(&self.install_dir) else {
+                continue;
+            };
+            let name = relative.to_string_lossy();
+            if let Some(version) = name.strip_suffix(".yaml") {
+                versions.push(version.to_owned());
+            }
+        }
+        versions.sort();
+        Ok(versions)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Release {
     pub reference: Reference,
     pub installed: InstalledRelease,
     pub paths: ReleasePaths,
-    pub(crate) config: Config,
 }
 
 impl Release {
@@ -59,14 +85,11 @@ impl Release {
         validate_safe_definition_name(name)?;
         validate_version(version)?;
         let install_dir = config.releases.dir.join(name);
-        ensure_within(&install_dir, Path::new(&format!("{version}.yaml")))?;
         let version_file = install_dir.join(format!("{version}.yaml"));
-        ensure_within(&install_dir, Path::new("default"))?;
         let default_file = install_dir.join("default");
         let reference = if name == "myself" {
             myself_reference(config)
         } else {
-            ensure_within(&config.references.dir, Path::new(&format!("{name}.yaml")))?;
             let reference_file = config.references.dir.join(format!("{name}.yaml"));
             if !reference_file.try_exists()? {
                 return Err(Error::InvalidInput(format!(
@@ -96,7 +119,6 @@ impl Release {
         Ok(Self {
             reference,
             installed,
-            config: config.clone(),
             paths: ReleasePaths {
                 install_dir,
                 version_file,
@@ -132,31 +154,8 @@ impl Release {
         }
     }
 
-    /// Versions are manifest paths relative to the release directory, because upstream tags
-    /// such as `kustomize/v5.0.0` contain slashes.
     pub fn list_versions(&self) -> Result<Vec<String>> {
-        let mut versions = Vec::new();
-        if !self.paths.install_dir.is_dir() {
-            return Ok(versions);
-        }
-        let entries = WalkDir::new(&self.paths.install_dir)
-            .into_iter()
-            .filter_entry(|entry| !is_transaction_directory(entry));
-        for entry in entries {
-            let entry = entry.map_err(|error| Error::InvalidInput(error.to_string()))?;
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let Ok(relative) = entry.path().strip_prefix(&self.paths.install_dir) else {
-                continue;
-            };
-            let name = relative.to_string_lossy();
-            if let Some(version) = name.strip_suffix(".yaml") {
-                versions.push(version.to_owned());
-            }
-        }
-        versions.sort();
-        Ok(versions)
+        self.paths.list_versions()
     }
 }
 

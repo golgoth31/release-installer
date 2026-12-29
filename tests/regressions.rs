@@ -102,23 +102,6 @@ impl Fixture {
     }
 }
 
-fn host_os() -> &'static str {
-    match std::env::consts::OS {
-        "macos" => "darwin",
-        other => other,
-    }
-}
-
-fn host_arch() -> &'static str {
-    match std::env::consts::ARCH {
-        "x86_64" => "amd64",
-        "aarch64" => "arm64",
-        "x86" => "386",
-        "arm" => "armv7",
-        other => other,
-    }
-}
-
 async fn serve(server: &httpmock::MockServer, path: &str, body: impl Into<Vec<u8>>) {
     let body = body.into();
     server
@@ -260,10 +243,15 @@ fn go_manifests_without_a_default_field_can_be_listed_and_cleaned() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn install_defaults_to_the_host_platform() {
+    // The fixture definition maps `arm` to `armv7`.
+    let asset_arch = match ri::platform::host_arch().as_str() {
+        "arm" => "armv7".to_owned(),
+        other => other.to_owned(),
+    };
     let server = httpmock::MockServer::start_async().await;
     serve(
         &server,
-        &format!("/hugo_v1_{}_{}", host_os(), host_arch()),
+        &format!("/hugo_v1_{}_{asset_arch}", ri::platform::host_os()),
         "host binary",
     )
     .await;

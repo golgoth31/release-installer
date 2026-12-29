@@ -1,26 +1,23 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::Read;
-use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use clap::Parser;
-
+use crate::archive::{archive_error, validate_archive_path};
 use crate::build_info::BUILD;
-use crate::cli::{Cli, Commands};
 use crate::config::Config;
 use crate::definitions::{definition_name, load_installed, myself_reference, parse_reference};
-use crate::fsutil::{atomic_write, cleanup_directories};
+use crate::fsutil::{cleanup_directories, existing_metadata, expand_home, remove_tree, rename};
 use crate::install::{InstallOptions, install_checked};
 use crate::platform::{host_arch, host_os};
 use crate::release::{Release, default_link_path, versioned_binary_path};
 use crate::{Error, Result, network};
 
 const DEFINITIONS_ARCHIVE: &str = "ri-releases-definitions.tar.gz";
-const GITHUB_API_BASE: &str = "https://api.github.com";
 const DEFINITION_MODE: u32 = 0o644;
 const EXECUTABLE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -30,38 +27,15 @@ pub struct UpdateOptions {
     pub force: bool,
 }
 
-pub async fn update(
-    client: &reqwest::Client,
-    config: &Config,
-    options: &UpdateOptions,
-    home: &Path,
-) -> Result<()> {
-    update_at(client, config, options, home, GITHUB_API_BASE).await
-}
-
-async fn update_at(
+/// Updates ri and hands over to the new version, or refreshes the definitions if ri is current.
+pub(crate) async fn update(
     client: &reqwest::Client,
     config: &Config,
     options: &UpdateOptions,
     home: &Path,
     api_base: &str,
+    reexec: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    let args: Vec<OsString> = std::env::args_os().collect();
-    update_with_reexec(client, config, options, home, api_base, &args, reexec).await
-}
-
-async fn update_with_reexec<F>(
-    client: &reqwest::Client,
-    config: &Config,
-    options: &UpdateOptions,
-    home: &Path,
-    api_base: &str,
-    args: &[OsString],
-    reexec: F,
-) -> Result<()>
-where
-    F: FnOnce(&Path, &[OsString]) -> Result<()>,
-{
     let reference = myself_reference(config);
     let versions = network::github_versions_at(
         client,
@@ -96,68 +70,26 @@ where
             result => result?,
         }
         let binary = validate_installed_binary(&release, &latest, &options.path, home).await?;
-        let filtered = reexec_args(args);
-        reexec(&binary, &filtered)?;
-        return Ok(());
+        return reexec(&binary);
     }
 
     update_definitions(client, config, LocalDefinitions::Discard).await
 }
 
-// Use the CLI's own Clap definition so short-option values keep their meaning.
-#[derive(Debug, PartialEq, Eq)]
-struct UpdateSemantics {
-    config: Option<PathBuf>,
-    debug: bool,
-}
-
-fn update_semantics(args: &[OsString]) -> Option<UpdateSemantics> {
-    let cli = Cli::try_parse_from(args).ok()?;
-    let Commands::Update(_) = cli.command else {
-        return None;
-    };
-    Some(UpdateSemantics {
-        config: cli.config,
-        debug: cli.debug,
-    })
-}
-
-fn remove_exact_force(args: &[OsString]) -> Vec<OsString> {
-    args.iter()
-        .filter(|arg| arg.as_os_str() != "--force" && arg.as_os_str() != "-f")
-        .cloned()
-        .collect()
-}
-
-fn canonical_reexec_args(args: &[OsString], semantics: &UpdateSemantics) -> Vec<OsString> {
-    let mut filtered = Vec::new();
-    if let Some(arg0) = args.first() {
-        filtered.push(arg0.clone());
-    }
-    if let Some(config) = &semantics.config {
-        filtered.push(OsString::from("--config"));
-        filtered.push(config.as_os_str().to_os_string());
-    }
-    if semantics.debug {
-        filtered.push(OsString::from("--debug"));
-    }
-    filtered.push(OsString::from("update-definitions"));
-    filtered
-}
-
 /// Builds the arguments for the newly installed `ri`.
 ///
 /// It only refreshes definitions: repeating `update --force` would re-execute forever.
-pub fn reexec_args(args: &[OsString]) -> Vec<OsString> {
-    if let Some(original) = update_semantics(args) {
-        return canonical_reexec_args(args, &original);
+pub fn reexec_args(config: Option<&Path>, debug: bool) -> Vec<OsString> {
+    let mut args = Vec::new();
+    if let Some(config) = config {
+        args.push("--config".into());
+        args.push(config.into());
     }
-
-    let filtered = remove_exact_force(args);
-    if let Some(original) = update_semantics(&filtered) {
-        return canonical_reexec_args(&filtered, &original);
+    if debug {
+        args.push("--debug".into());
     }
-    filtered
+    args.push("update-definitions".into());
+    args
 }
 
 fn validate_update_version(version: &str) -> Result<()> {
@@ -182,25 +114,15 @@ async fn validate_installed_binary(
     let link_base = expand_home(install_path, home)?;
     let binary = versioned_binary_path(&link_base, "ri", "", version)?;
     let metadata = std::fs::symlink_metadata(&binary)?;
-    if !metadata.file_type().is_file() || metadata.file_type().is_symlink() {
+    if !metadata.is_file() {
         return Err(Error::InvalidInput(format!(
             "installed update binary is not a regular file: {}",
             binary.display()
         )));
     }
 
-    let install_root = link_base.canonicalize()?;
-    let binary_parent = binary
-        .parent()
-        .ok_or_else(|| Error::InvalidInput("installed update binary has no parent".to_owned()))?;
-    let canonical_parent = binary_parent.canonicalize()?;
-    if !canonical_parent.starts_with(&install_root) {
-        return Err(Error::InvalidInput(
-            "installed update binary escapes its installation directory".to_owned(),
-        ));
-    }
     let canonical_binary = binary.canonicalize()?;
-    if !canonical_binary.starts_with(&install_root) {
+    if !canonical_binary.starts_with(link_base.canonicalize()?) {
         return Err(Error::InvalidInput(
             "installed update binary escapes its installation directory".to_owned(),
         ));
@@ -222,13 +144,7 @@ async fn validate_installed_binary(
         )));
     }
     let target = std::fs::read_link(&link)?;
-    let resolved = if target.is_absolute() {
-        target
-    } else {
-        link.parent()
-            .ok_or_else(|| Error::InvalidInput("installed update link has no parent".to_owned()))?
-            .join(target)
-    };
+    let resolved = link.with_file_name("").join(target);
     if resolved.canonicalize()? != canonical_binary {
         return Err(Error::InvalidInput(
             "installed update link does not target the requested version".to_owned(),
@@ -284,34 +200,13 @@ async fn validate_executable_version_with_timeout(
     Ok(())
 }
 
-fn expand_home(path: &Path, home: &Path) -> Result<PathBuf> {
-    let expanded = if path == Path::new("~") {
-        home.to_path_buf()
-    } else if let Ok(relative) = path.strip_prefix("~") {
-        home.join(relative)
-    } else if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        return Err(Error::InvalidInput(
-            "install path must be absolute or start with ~/".to_owned(),
-        ));
-    };
-    if !expanded.is_absolute() {
-        return Err(Error::InvalidInput(
-            "install path must be absolute".to_owned(),
-        ));
-    }
-    Ok(expanded)
-}
-
-fn reexec(binary: &Path, args: &[OsString]) -> Result<()> {
+pub(crate) fn reexec(binary: &Path, args: &[OsString]) -> Result<()> {
     let mut command = Command::new(binary);
-    if let Some(arg0) = args.first() {
+    if let Some(arg0) = std::env::args_os().next() {
         command.arg0(arg0);
     }
-    command.args(args.iter().skip(1));
-    let error = command.exec();
-    Err(Error::Io(error))
+    let error = command.args(args).exec();
+    Err(Error::Io(error).at(binary))
 }
 
 /// What happens to definitions that the published archive does not contain.
@@ -350,19 +245,22 @@ pub(crate) async fn update_definitions(
     if local == LocalDefinitions::Keep && existing_definitions_dir(destination)? {
         copy_missing_entries(destination, &staged)?;
     }
-    replace_definitions(&staged, destination, transaction.path())
+    replace_definitions(
+        &staged,
+        destination,
+        transaction.path(),
+        rename,
+        remove_tree,
+    )
 }
 
 fn existing_definitions_dir(destination: &Path) -> Result<bool> {
-    match std::fs::symlink_metadata(destination) {
-        Ok(metadata) if metadata.file_type().is_dir() && !metadata.file_type().is_symlink() => {
-            Ok(true)
-        }
-        Ok(_) => Err(Error::InvalidInput(
+    match existing_metadata(destination)? {
+        Some(metadata) if metadata.is_dir() => Ok(true),
+        Some(_) => Err(Error::InvalidInput(
             "definitions destination is not a regular directory".to_owned(),
         )),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(Error::Io(error)),
+        None => Ok(false),
     }
 }
 
@@ -370,7 +268,7 @@ fn copy_missing_entries(source: &Path, destination: &Path) -> Result<()> {
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
         let target = destination.join(entry.file_name());
-        if std::fs::symlink_metadata(&target).is_ok() {
+        if existing_metadata(&target)?.is_some() {
             continue;
         }
         let file_type = entry.file_type()?;
@@ -395,7 +293,7 @@ fn extract_definition_archive(archive_path: &Path, destination: &Path) -> Result
     for entry in archive.entries().map_err(archive_error)? {
         let mut entry = entry.map_err(archive_error)?;
         let path = entry.path().map_err(archive_error)?.into_owned();
-        validate_definition_path(&path)?;
+        validate_archive_path(&path)?;
         if !entry.header().entry_type().is_file()
             || !path
                 .extension()
@@ -412,11 +310,10 @@ fn extract_definition_archive(archive_path: &Path, destination: &Path) -> Result
         parse_reference(&contents).map_err(|error| {
             Error::InvalidInput(format!("invalid definition {name}.yaml: {error}"))
         })?;
-        atomic_write(
-            &destination.join(format!("{name}.yaml")),
-            &contents,
-            DEFINITION_MODE,
-        )?;
+        // The staging directory is activated as a whole, so single files need no atomic write.
+        let output = destination.join(format!("{name}.yaml"));
+        std::fs::write(&output, &contents)?;
+        std::fs::set_permissions(&output, std::fs::Permissions::from_mode(DEFINITION_MODE))?;
     }
 
     if seen.is_empty() {
@@ -427,44 +324,7 @@ fn extract_definition_archive(archive_path: &Path, destination: &Path) -> Result
     Ok(())
 }
 
-fn validate_definition_path(path: &Path) -> Result<()> {
-    let mut has_normal_component = false;
-    for component in path.components() {
-        match component {
-            Component::Normal(_) => has_normal_component = true,
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(Error::Archive("unsafe archive path".to_owned()));
-            }
-        }
-    }
-    if !has_normal_component || path.as_os_str().as_bytes().contains(&0) {
-        return Err(Error::Archive("unsafe archive path".to_owned()));
-    }
-    Ok(())
-}
-
-fn replace_definitions(staged: &Path, destination: &Path, transaction: &Path) -> Result<()> {
-    replace_definitions_with_rename(staged, destination, transaction, |from, to| {
-        std::fs::rename(from, to)
-    })
-}
-
-fn replace_definitions_with_rename<F>(
-    staged: &Path,
-    destination: &Path,
-    transaction: &Path,
-    rename: F,
-) -> Result<()>
-where
-    F: FnMut(&Path, &Path) -> std::io::Result<()>,
-{
-    replace_definitions_with_io(staged, destination, transaction, rename, |path| {
-        std::fs::remove_dir_all(path)
-    })
-}
-
-fn replace_definitions_with_io<F, C>(
+fn replace_definitions<F, C>(
     staged: &Path,
     destination: &Path,
     transaction: &Path,
@@ -486,8 +346,7 @@ where
     }
 
     match rename(staged, destination) {
-        Ok(()) => cleanup_directories(backup.as_deref(), cleanup)
-            .map_err(|error| Error::Committed(Box::new(error))),
+        Ok(()) => cleanup_directories(backup.as_deref(), cleanup).map_err(Error::committed),
         Err(error) => {
             if let Some(backup) = backup
                 && let Err(rollback) = rename(&backup, destination)
@@ -509,34 +368,26 @@ fn persistent_backup_path(transaction: &Path) -> Result<PathBuf> {
     let mut backup_name = name.to_os_string();
     backup_name.push(".previous");
     let backup = transaction.with_file_name(backup_name);
-    match std::fs::symlink_metadata(&backup) {
-        Ok(_) => Err(Error::InvalidInput(format!(
+    if existing_metadata(&backup)?.is_some() {
+        return Err(Error::InvalidInput(format!(
             "backup destination already exists: {}",
             backup.display()
-        ))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(backup),
-        Err(error) => Err(Error::Io(error)),
+        )));
     }
-}
-
-fn archive_error(error: impl std::fmt::Display) -> Error {
-    Error::Archive(error.to_string())
+    Ok(backup)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
 
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use sha2::{Digest, Sha256};
 
     use super::{
-        UpdateOptions, extract_definition_archive, replace_definitions_with_io,
-        replace_definitions_with_rename, update_with_reexec,
+        UpdateOptions, extract_definition_archive, remove_tree, replace_definitions, update,
         validate_executable_version_with_timeout, validate_installed_binary,
         validate_update_version,
     };
@@ -638,18 +489,7 @@ mod tests {
         previous
     }
 
-    fn update_args(path: &Path) -> Vec<OsString> {
-        vec![
-            OsString::from("ri"),
-            OsString::from("update"),
-            OsString::from("--force"),
-            OsString::from("-f"),
-            OsString::from("--path"),
-            path.as_os_str().to_os_string(),
-        ]
-    }
-
-    fn no_reexec(_: &Path, _: &[OsString]) -> Result<()> {
+    fn no_reexec(_: &Path) -> Result<()> {
         panic!("re-exec should not happen")
     }
 
@@ -685,9 +525,8 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let config = test_config(&home, "https://artifacts.example.test", &server.base_url());
         let previous = write_previous_definitions(&config);
-        let args = update_args(&temp.path().join("bin"));
 
-        let result = update_with_reexec(
+        let result = update(
             &crate::network::client().unwrap(),
             &config,
             &UpdateOptions {
@@ -696,7 +535,6 @@ mod tests {
             },
             &home,
             &server.base_url(),
-            &args,
             no_reexec,
         )
         .await;
@@ -734,9 +572,8 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let config = test_config(&home, "https://artifacts.example.test", &server.base_url());
         let previous = write_previous_definitions(&config);
-        let args = update_args(&temp.path().join("bin"));
 
-        let result = update_with_reexec(
+        let result = update(
             &crate::network::client().unwrap(),
             &config,
             &UpdateOptions {
@@ -745,7 +582,6 @@ mod tests {
             },
             &home,
             &server.base_url(),
-            &args,
             no_reexec,
         )
         .await;
@@ -788,9 +624,8 @@ mod tests {
         std::fs::create_dir_all(&home).unwrap();
         let config = test_config(&home, "https://artifacts.example.test", &server.base_url());
         let previous = write_previous_definitions(&config);
-        let args = update_args(&temp.path().join("bin"));
 
-        update_with_reexec(
+        update(
             &crate::network::client().unwrap(),
             &config,
             &UpdateOptions {
@@ -799,7 +634,6 @@ mod tests {
             },
             &home,
             &server.base_url(),
-            &args,
             no_reexec,
         )
         .await
@@ -845,17 +679,8 @@ mod tests {
                     .json_body(serde_json::json!([{ "tag_name": latest }]));
             })
             .await;
-        let os = match std::env::consts::OS {
-            "macos" => "darwin",
-            other => other,
-        };
-        let arch = match std::env::consts::ARCH {
-            "x86_64" => "amd64",
-            "aarch64" => "arm64",
-            "x86" => "386",
-            "arm" => "armv7",
-            other => other,
-        };
+        let os = crate::platform::host_os();
+        let arch = asset_arch();
         let asset = format!("ri_{latest}_{os}_{arch}");
         let binary = version_script(latest);
         let artifact = artifact_server
@@ -884,11 +709,9 @@ mod tests {
         );
         let previous = write_previous_definitions(&config);
         let bin = temp.path().join("bin");
-        let args = update_args(&bin);
-        let captured = Arc::new(Mutex::new(None::<(PathBuf, Vec<OsString>)>));
-        let captured_by_reexec = Arc::clone(&captured);
+        let mut reexecuted = None;
 
-        update_with_reexec(
+        update(
             &crate::network::client().unwrap(),
             &config,
             &UpdateOptions {
@@ -897,9 +720,8 @@ mod tests {
             },
             &home,
             &api_server.base_url(),
-            &args,
-            move |path: &Path, filtered: &[OsString]| {
-                *captured_by_reexec.lock().unwrap() = Some((path.to_path_buf(), filtered.to_vec()));
+            |path| {
+                reexecuted = Some(path.to_path_buf());
                 Ok(())
             },
         )
@@ -907,15 +729,7 @@ mod tests {
         .unwrap();
 
         let expected_binary = bin.join(format!("ri_{latest}"));
-        {
-            let captured = captured.lock().unwrap();
-            let (reexec_path, filtered) = captured.as_ref().unwrap();
-            assert_eq!(reexec_path, &expected_binary);
-            assert!(!filtered.contains(&OsString::from("--force")));
-            assert!(!filtered.contains(&OsString::from("-f")));
-            assert!(!filtered.contains(&OsString::from("--path")));
-            assert_eq!(filtered.last(), Some(&OsString::from("update-definitions")));
-        }
+        assert_eq!(reexecuted.as_ref(), Some(&expected_binary));
         assert_eq!(std::fs::read(&expected_binary).unwrap(), binary);
         let manifest = config
             .releases
@@ -930,6 +744,14 @@ mod tests {
         checksum_mock.assert_async().await;
     }
 
+    /// Release assets use `armv7` for the architecture that `--arch` calls `arm`.
+    fn asset_arch() -> String {
+        match crate::platform::host_arch().as_str() {
+            "arm" => "armv7".to_owned(),
+            other => other.to_owned(),
+        }
+    }
+
     /// Serves one ri release whose binary reports `reported`.
     async fn serve_release(server: &httpmock::MockServer, version: &str, reported: &str) {
         let binary = version_script(reported);
@@ -939,10 +761,7 @@ mod tests {
             .spec;
         let reference = crate::definitions::myself_reference(&Config::defaults(Path::new("/")));
         release.os = crate::platform::host_os();
-        release.arch = match crate::platform::host_arch().as_str() {
-            "arm" => "armv7".to_owned(),
-            other => other.to_owned(),
-        };
+        release.arch = asset_arch();
         let asset = crate::template::render(&reference.spec.file.src, &release).unwrap();
         let checksum = format!("{}  {asset}\n", hex::encode(Sha256::digest(&binary)));
         let checksum_file =
@@ -975,7 +794,7 @@ mod tests {
         let bin = home.join("bin");
         let config = test_config(home, &server.base_url(), &server.base_url());
         let mut reexecuted = false;
-        let result = update_with_reexec(
+        let result = update(
             &crate::network::client().unwrap(),
             &config,
             &UpdateOptions {
@@ -984,8 +803,7 @@ mod tests {
             },
             home,
             &server.base_url(),
-            &update_args(&bin),
-            |_, _| {
+            |_| {
                 reexecuted = true;
                 Ok(())
             },
@@ -1145,15 +963,20 @@ mod tests {
         std::fs::write(staged.join("hugo.yaml"), b"new definitions").unwrap();
         let mut rename_calls = 0;
 
-        let result =
-            replace_definitions_with_rename(&staged, &destination, &transaction, |from, to| {
+        let result = replace_definitions(
+            &staged,
+            &destination,
+            &transaction,
+            |from, to| {
                 rename_calls += 1;
                 if rename_calls == 2 {
                     Err(std::io::Error::other("injected activation failure"))
                 } else {
                     std::fs::rename(from, to)
                 }
-            });
+            },
+            remove_tree,
+        );
 
         assert!(matches!(result, Err(Error::Io(_))));
         assert_eq!(rename_calls, 3, "backup, activation, and rollback");
@@ -1185,7 +1008,7 @@ mod tests {
         backup_name.push(".previous");
         let backup = transaction.path().with_file_name(backup_name);
 
-        let error = replace_definitions_with_io(
+        let error = replace_definitions(
             &staged,
             &destination,
             transaction.path(),
@@ -1228,7 +1051,7 @@ mod tests {
         let backup = transaction.path().with_file_name(backup_name);
         let mut rename_calls = 0;
 
-        let result = replace_definitions_with_rename(
+        let result = replace_definitions(
             &staged,
             &destination,
             transaction.path(),
@@ -1240,6 +1063,7 @@ mod tests {
                     _ => std::fs::rename(from, to),
                 }
             },
+            remove_tree,
         );
         let message = result.unwrap_err().to_string();
         drop(transaction);

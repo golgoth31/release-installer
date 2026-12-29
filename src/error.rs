@@ -45,6 +45,11 @@ impl Error {
         }
     }
 
+    /// Marks a cleanup failure that happened after the change became active.
+    pub(crate) fn committed(self) -> Self {
+        Self::Committed(Box::new(self))
+    }
+
     /// Formats the error with every cause that its own message does not already contain.
     pub fn report(&self) -> String {
         let mut message = self.to_string();
