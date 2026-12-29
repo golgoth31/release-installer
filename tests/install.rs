@@ -117,7 +117,7 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::cargo_bin("ri").unwrap();
+        let mut command = common::ri();
         command
             .env("HOME", &self.home)
             .arg("--config")

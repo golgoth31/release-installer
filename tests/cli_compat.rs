@@ -3,14 +3,13 @@ mod common;
 use std::os::unix::fs::PermissionsExt;
 use std::{path::Path, process::Command as ProcessCommand};
 
-use assert_cmd::Command;
 use common::{CliFixture, definitions_archive, reference_yaml};
 use predicates::prelude::*;
 
 #[test]
 fn version_command_is_available() {
     let home = tempfile::tempdir().unwrap();
-    let mut command = Command::cargo_bin("ri").unwrap();
+    let mut command = common::ri();
     command
         .env("HOME", home.path())
         .arg("version")
@@ -29,7 +28,7 @@ fn version_command_reports_current_build_metadata() {
     let expected = metadata_output(&version, &date, &built_by);
 
     let home = tempfile::tempdir().unwrap();
-    let mut command = Command::cargo_bin("ri").unwrap();
+    let mut command = common::ri();
     command
         .env("HOME", home.path())
         .arg("version")
@@ -49,8 +48,7 @@ fn version_ignores_broken_explicit_and_default_configuration() {
     std::fs::write(&default, b"default: [broken").unwrap();
     std::fs::write(&explicit, b"explicit: [broken").unwrap();
 
-    Command::cargo_bin("ri")
-        .unwrap()
+    common::ri()
         .env("HOME", &home)
         .arg("--config")
         .arg(&explicit)
@@ -73,8 +71,7 @@ fn version_does_not_rewrite_an_existing_default_configuration() {
     let original = b"# preserve this comment\nrepo: https://example.test/custom\n";
     std::fs::write(&default, original).unwrap();
 
-    Command::cargo_bin("ri")
-        .unwrap()
+    common::ri()
         .env("HOME", &home)
         .arg("version")
         .assert()
@@ -470,7 +467,7 @@ async fn init_validation_failure_preserves_previous_definitions() {
         .arg("init")
         .assert()
         .failure()
-        .stdout("")
+        .stdout(predicate::str::ends_with("Downloading references\n"))
         .stderr(predicate::str::contains("broken.yaml"));
 
     assert_eq!(std::fs::read(previous_path).unwrap(), previous);
@@ -520,8 +517,7 @@ async fn init_rejects_an_outside_state_root_before_creating_directories() {
     )
     .unwrap();
 
-    Command::cargo_bin("ri")
-        .unwrap()
+    common::ri()
         .env("HOME", &home)
         .arg("--config")
         .arg(&config)

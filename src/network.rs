@@ -41,28 +41,20 @@ pub async fn download_with_progress(
         .error_for_status()?;
 
     std::fs::create_dir_all(parent)?;
-    let mut progress_guard = match progress {
-        Some(progress) => progress.start(response.content_length())?,
-        None => None,
-    };
-    async {
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|error| with_url(error, url))?
-        {
-            temporary.write_all(&chunk)?;
-            if let Some(guard) = &progress_guard {
-                guard.update(chunk.len() as u64)?;
-            }
+    let progress_guard = progress.and_then(|progress| progress.start(response.content_length()));
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| with_url(error, url))?
+    {
+        temporary.write_all(&chunk)?;
+        if let Some(guard) = &progress_guard {
+            guard.advance(chunk.len() as u64);
         }
-        if let Some(guard) = progress_guard.take() {
-            guard.finish()?;
-        }
-        crate::fsutil::persist(temporary, destination, None)
     }
-    .await
+    drop(progress_guard);
+    crate::fsutil::persist(temporary, destination, None)
 }
 
 pub async fn github_versions_at(

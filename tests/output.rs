@@ -15,8 +15,73 @@ fn styled_output_contains_ansi_colors_when_enabled() {
 
     assert_eq!(
         output.contents(),
-        "\u{1b}[1;34mInstalling \"hugo\"\u{1b}[0m\n\u{1b}[93m» Requested:\u{1b}[0m\n\u{1b}[92m✓ Done\u{1b}[0m\n"
+        "\u{1b}[1;94mInstalling \"hugo\"\u{1b}[0m\n\u{1b}[96m» Requested:\u{1b}[0m\n\u{1b}[92m✓ Done\u{1b}[0m\n"
     );
+}
+
+#[test]
+fn each_line_kind_has_its_color() {
+    let section = Some("1;94");
+    let cases = [
+        ("Installing \"hugo\"", section),
+        ("Cleaning \"hugo\"", section),
+        ("Initializing release-installer", section),
+        ("  Create Directory", section),
+        ("  Downloading references", section),
+        ("  Release files", section),
+        ("  Downloading files", section),
+        ("Available releases", section),
+        ("Installed releases", section),
+        ("Updating ri binary from v1 to v2", section),
+        ("No need to update ri binary", section),
+        ("Updating reference definitions", section),
+        ("» Requested:", Some("96")),
+        ("⚠ Checksum verification disabled", Some("93")),
+        ("✓ Done", Some("92")),
+        ("√ hugo (v1)", Some("92")),
+        ("✗ Failed", Some("91")),
+        ("Version: v1.0.0", None),
+        ("  indented text", None),
+    ];
+    for (line, color) in cases {
+        let output = Output::buffered(true, false);
+        output.write(line).unwrap();
+        let expected = match color {
+            Some(color) => format!("\u{1b}[{color}m{line}\u{1b}[0m"),
+            None => line.to_owned(),
+        };
+        assert_eq!(output.contents(), expected, "{line:?}");
+    }
+}
+
+/// An installed ri parses this line from the next version and passes its environment on.
+#[test]
+fn version_line_stays_plain_when_color_is_forced() {
+    let fixture = CliFixture::new("http://127.0.0.1:9");
+    let output = fixture
+        .command()
+        .arg("version")
+        .env("CLICOLOR_FORCE", "1")
+        .assert()
+        .success();
+    let stdout = String::from_utf8_lossy(&output.get_output().stdout).into_owned();
+    let first = stdout.lines().next().unwrap();
+    assert!(first.starts_with("Version: "), "{first:?}");
+    assert!(!first.contains('\u{1b}'), "{first:?}");
+}
+
+#[test]
+fn piped_output_is_printed_when_the_command_fails() {
+    let fixture = CliFixture::new("http://127.0.0.1:9");
+    fixture.write_reference("hugo", "gohugoio", "hugo", "http://127.0.0.1:9/hugo");
+
+    let output = fixture
+        .command()
+        .args(["install", "hugo", "--version", "v1"])
+        .assert()
+        .failure();
+    let stdout = String::from_utf8_lossy(&output.get_output().stdout).into_owned();
+    assert!(stdout.contains("» Requested:"), "{stdout:?}");
 }
 
 #[tokio::test]
@@ -60,12 +125,12 @@ fn cli_uses_colors_when_color_output_is_forced() {
         .env_remove("NO_COLOR")
         .assert()
         .success()
-        .stdout("\u{1b}[1;34mAvailable releases\u{1b}[0m\n\u{1b}[93m» hugo\u{1b}[0m\n\n")
+        .stdout("\u{1b}[1;94mAvailable releases\u{1b}[0m\n\u{1b}[96m» hugo\u{1b}[0m\n\n")
         .stderr("");
 }
 
 #[tokio::test]
-async fn final_progress_failure_preserves_the_previous_destination() {
+async fn progress_write_failure_does_not_fail_the_download() {
     struct FailFinalWriter {
         buffer: Arc<Mutex<Vec<u8>>>,
     }
@@ -112,11 +177,25 @@ async fn final_progress_failure_preserves_the_previous_destination() {
     )
     .await;
 
-    assert!(result.is_err());
-    assert_eq!(
-        std::fs::read(destination).unwrap(),
-        b"previous contents".as_slice()
-    );
+    result.unwrap();
+    assert_eq!(std::fs::read(destination).unwrap(), b"12345678".as_slice());
+}
+
+struct SignalWriter {
+    buffer: Arc<Mutex<Vec<u8>>>,
+    written: tokio::sync::mpsc::UnboundedSender<()>,
+}
+
+impl std::io::Write for SignalWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.buffer.lock().unwrap().extend_from_slice(bytes);
+        let _ = self.written.send(());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[tokio::test]
@@ -126,6 +205,7 @@ async fn dropping_a_download_finishes_progress_without_replacing_the_destination
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut request = [0_u8; 2048];
@@ -134,16 +214,24 @@ async fn dropping_a_download_finishes_progress_without_replacing_the_destination
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nx")
             .unwrap();
         stream.flush().unwrap();
-        std::thread::sleep(Duration::from_millis(500));
-        let _ = stream.write_all(b"456789012");
+        let _ = finished.recv();
     });
     let client =
-        ri::network::client_with_timeouts(Duration::from_secs(2), Duration::from_millis(100))
+        ri::network::client_with_timeouts(Duration::from_secs(30), Duration::from_secs(10))
             .unwrap();
     let temp = tempfile::tempdir().unwrap();
     let destination = temp.path().join("download");
     std::fs::write(&destination, b"previous contents").unwrap();
-    let output = Output::buffered(false, true);
+    let (rendered_sender, mut rendered_receiver) = tokio::sync::mpsc::unbounded_channel();
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let output = Output::with_writer(
+        SignalWriter {
+            buffer: Arc::clone(&buffer),
+            written: rendered_sender,
+        },
+        false,
+        true,
+    );
     let progress = output.progress();
 
     let url = format!("http://{address}/trickling");
@@ -153,12 +241,13 @@ async fn dropping_a_download_finishes_progress_without_replacing_the_destination
         tokio::pin!(download);
         tokio::select! {
             result = &mut download => panic!("download unexpectedly finished: {result:?}"),
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {}
+            _ = rendered_receiver.recv() => {}
         }
     }
+    finish.send(()).unwrap();
     server.join().unwrap();
 
-    let rendered = output.contents();
+    let rendered = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
     assert!(rendered.contains("\r\u{1b}[K["), "{rendered:?}");
     assert!(rendered.ends_with('\n'), "{rendered:?}");
     assert_eq!(

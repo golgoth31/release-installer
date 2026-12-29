@@ -10,6 +10,15 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use ri::config::Config;
 
+/// The `ri` binary, without the caller's color settings, which would change the expected output.
+pub fn ri() -> Command {
+    let mut command = Command::cargo_bin("ri").expect("failed to locate ri binary");
+    for name in ["NO_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "FORCE_COLOR"] {
+        command.env_remove(name);
+    }
+    command
+}
+
 pub struct CliFixture {
     _temp: tempfile::TempDir,
     pub home: PathBuf,
@@ -49,7 +58,7 @@ impl CliFixture {
     }
 
     pub fn command(&self) -> Command {
-        let mut command = Command::cargo_bin("ri").expect("failed to locate ri binary");
+        let mut command = ri();
         command
             .env("HOME", &self.home)
             .arg("--config")

@@ -27,13 +27,23 @@ pub struct UpdateOptions {
     pub force: bool,
 }
 
-pub(crate) struct UpdateHooks<'a, B, A> {
-    pub progress: Option<&'a Progress>,
-    pub before_definitions: B,
-    pub after_definitions: A,
+/// Steps of an update, as they happen.
+#[derive(Debug)]
+pub(crate) enum UpdateEvent<'a> {
+    /// Before `latest` is downloaded and installed.
+    Updating {
+        latest: &'a str,
+    },
+    /// ri is current; the definitions are refreshed next.
+    UpToDate,
+    DefinitionsUpdated,
 }
 
-/// Updates ri and hands over to the new version, or refreshes the definitions if ri is current.
+pub(crate) struct UpdateHooks<'a, E> {
+    pub progress: Option<&'a Progress>,
+    pub on_event: E,
+}
+
 #[cfg(test)]
 pub(crate) async fn update(
     client: &reqwest::Client,
@@ -51,31 +61,29 @@ pub(crate) async fn update(
         api_base,
         UpdateHooks {
             progress: None,
-            before_definitions: || Ok(()),
-            after_definitions: || Ok(()),
+            on_event: |_: UpdateEvent<'_>| Ok(()),
         },
         reexec,
     )
     .await
 }
 
-pub(crate) async fn update_with_progress<B, A>(
+/// Updates ri and hands over to the new version, or refreshes the definitions if ri is current.
+pub(crate) async fn update_with_progress<E>(
     client: &reqwest::Client,
     config: &Config,
     options: &UpdateOptions,
     home: &Path,
     api_base: &str,
-    hooks: UpdateHooks<'_, B, A>,
+    hooks: UpdateHooks<'_, E>,
     reexec: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()>
 where
-    B: FnOnce() -> Result<()>,
-    A: FnOnce() -> Result<()>,
+    E: FnMut(UpdateEvent<'_>) -> Result<()>,
 {
     let UpdateHooks {
         progress,
-        before_definitions,
-        after_definitions,
+        mut on_event,
     } = hooks;
     let reference = myself_reference(config);
     let versions = network::github_versions_at(
@@ -101,6 +109,7 @@ where
             default: true,
             force: options.force,
         };
+        on_event(UpdateEvent::Updating { latest: &latest })?;
         // Checking the staged binary keeps a release that cannot run from replacing this one.
         let installed = install_checked_with_progress(
             &mut release,
@@ -118,9 +127,9 @@ where
         return reexec(&binary);
     }
 
-    before_definitions()?;
+    on_event(UpdateEvent::UpToDate)?;
     update_definitions_with_progress(client, config, LocalDefinitions::Discard, progress).await?;
-    after_definitions()
+    on_event(UpdateEvent::DefinitionsUpdated)
 }
 
 /// Builds the arguments for the newly installed `ri`.
@@ -435,9 +444,10 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{
-        UpdateHooks, UpdateOptions, extract_definition_archive, remove_tree, replace_definitions,
-        update, update_with_progress, validate_executable_version_with_timeout,
-        validate_installed_binary, validate_update_version,
+        UpdateEvent, UpdateHooks, UpdateOptions, extract_definition_archive, remove_tree,
+        replace_definitions, update, update_with_progress,
+        validate_executable_version_with_timeout, validate_installed_binary,
+        validate_update_version,
     };
     use crate::build_info::BUILD;
     use crate::config::Config;
@@ -737,6 +747,7 @@ mod tests {
         let config = test_config(&home, "https://artifacts.example.test", &server.base_url());
         let output = Output::buffered(false, true);
         let progress = output.progress();
+        let mut events = Vec::new();
 
         update_with_progress(
             &crate::network::client().unwrap(),
@@ -749,8 +760,10 @@ mod tests {
             &server.base_url(),
             UpdateHooks {
                 progress: Some(&progress),
-                before_definitions: || Ok(()),
-                after_definitions: || Ok(()),
+                on_event: |event: UpdateEvent<'_>| {
+                    events.push(format!("{event:?}"));
+                    Ok(())
+                },
             },
             no_reexec,
         )
@@ -760,6 +773,7 @@ mod tests {
         let rendered = output.contents();
         assert!(rendered.contains("\r\u{1b}[K["), "{rendered:?}");
         assert!(rendered.contains("100.0%"), "{rendered:?}");
+        assert_eq!(events, ["UpToDate", "DefinitionsUpdated"]);
         releases.assert_async().await;
         download.assert_async().await;
     }
@@ -813,8 +827,11 @@ mod tests {
         let previous = write_previous_definitions(&config);
         let bin = temp.path().join("bin");
         let mut reexecuted = None;
+        let output = Output::buffered(false, true);
+        let progress = output.progress();
+        let mut events = Vec::new();
 
-        update(
+        update_with_progress(
             &crate::network::client().unwrap(),
             &config,
             &UpdateOptions {
@@ -823,6 +840,13 @@ mod tests {
             },
             &home,
             &api_server.base_url(),
+            UpdateHooks {
+                progress: Some(&progress),
+                on_event: |event: UpdateEvent<'_>| {
+                    events.push(format!("{event:?}"));
+                    Ok(())
+                },
+            },
             |path| {
                 reexecuted = Some(path.to_path_buf());
                 Ok(())
@@ -832,6 +856,8 @@ mod tests {
         .unwrap();
 
         let expected_binary = bin.join(format!("ri_{latest}"));
+        assert_eq!(events, [format!("Updating {{ latest: {latest:?} }}")]);
+        assert!(output.contents().contains("100.0%"));
         assert_eq!(reexecuted.as_ref(), Some(&expected_binary));
         assert_eq!(std::fs::read(&expected_binary).unwrap(), binary);
         let manifest = config

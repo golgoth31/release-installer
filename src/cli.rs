@@ -111,9 +111,19 @@ pub struct CleanArgs {
 
 pub async fn run(cli: Cli) -> crate::Result<()> {
     let output = crate::output::Output::stdout();
-    run_with_api_base_io(cli, crate::network::GITHUB_API_BASE, None, &output).await?;
-    output.finish()?;
-    Ok(())
+    let changes_files = !matches!(cli.command, Commands::List(_) | Commands::Version);
+    let result = run_with_api_base_io(cli, crate::network::GITHUB_API_BASE, None, &output).await;
+    // Buffered output is printed even when the command fails; the command error wins.
+    let flushed = output.finish();
+    result?;
+    flushed.map_err(|error| {
+        let error = Error::from(error);
+        if changes_files {
+            error.committed()
+        } else {
+            error
+        }
+    })
 }
 
 #[cfg(test)]
@@ -177,7 +187,7 @@ async fn run_with_api_base_io(
                         crate::install::InstallEvent::FileSaved(report) => {
                             output.write(&install_file_saved_output(report))?
                         }
-                        crate::install::InstallEvent::DefaultLink(report) => {
+                        crate::install::InstallEvent::LinkingDefault(report) => {
                             output.write(&install_default_link_output(report))?
                         }
                     }
@@ -185,8 +195,7 @@ async fn run_with_api_base_io(
                 },
             )
             .await?;
-            output.write(&install_finish_output(&report))?;
-            Ok(())
+            report_committed(output, &install_finish_output(&report))
         }
         Commands::Update(args) => {
             let options = crate::update::UpdateOptions {
@@ -208,18 +217,28 @@ async fn run_with_api_base_io(
                 api_base,
                 crate::update::UpdateHooks {
                     progress: Some(&progress),
-                    before_definitions: || {
-                        output.write(
+                    on_event: |event: crate::update::UpdateEvent<'_>| match event {
+                        crate::update::UpdateEvent::Updating { latest } => {
+                            Ok(output.write(&format!(
+                                "Updating ri binary from {} to {latest}\n",
+                                crate::build_info::BUILD.version
+                            ))?)
+                        }
+                        crate::update::UpdateEvent::UpToDate => Ok(output.write(
                             "No need to update ri binary\nUpdating reference definitions\n",
-                        )?;
-                        Ok(())
-                    },
-                    after_definitions: || {
-                        output.write("✓ Done\n")?;
-                        Ok(())
+                        )?),
+                        crate::update::UpdateEvent::DefinitionsUpdated => {
+                            report_committed(output, "✓ Done\n")
+                        }
                     },
                 },
-                |binary| crate::update::reexec(binary, &args),
+                |binary| {
+                    // exec never returns, so this is the last chance to print buffered output.
+                    if let Err(error) = output.finish() {
+                        log::warn!("{error}");
+                    }
+                    crate::update::reexec(binary, &args)
+                },
             )
             .await?;
             Ok(())
@@ -235,13 +254,11 @@ async fn run_with_api_base_io(
                 Some(&progress),
             )
             .await?;
-            output.write("✓ Done\n")?;
-            Ok(())
+            report_committed(output, "✓ Done\n")
         }
         Commands::Clean(args) => {
             let rendered = clean(&config, &args)?;
-            output.write(&rendered)?;
-            Ok(())
+            report_committed(output, &rendered)
         }
         Commands::List(args) => {
             let rendered = list(&config, &args, api_base).await?;
@@ -253,6 +270,13 @@ async fn run_with_api_base_io(
             Ok(())
         }
     }
+}
+
+/// Reports a change that is already active: a failure here must not read as a failed operation.
+fn report_committed(output: &crate::output::Output, text: &str) -> Result<()> {
+    output
+        .write(text)
+        .map_err(|error| Error::from(error).committed())
 }
 
 fn install_start_output(report: &crate::install::InstallReport) -> String {
@@ -339,7 +363,7 @@ fn clean(config: &Config, args: &CleanArgs) -> Result<String> {
 }
 
 /// `update` reads the first line of this output from a newly downloaded ri, including from
-/// older versions. Keep `Version: <tag>` first.
+/// older versions. Keep `Version: <tag>` first and uncolored.
 fn version() -> String {
     let build = crate::build_info::BUILD;
     format!(
@@ -553,6 +577,62 @@ mod tests {
         }
     }
 
+    /// Accepts everything except writes that contain `needle`.
+    struct FailOn(&'static str);
+
+    impl std::io::Write for FailOn {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if String::from_utf8_lossy(bytes).contains(self.0) {
+                return Err(std::io::ErrorKind::BrokenPipe.into());
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Serves a `hugo` release with its checksum, and returns how to install it.
+    async fn serve_hugo(server: &httpmock::MockServer, context: &TestContext) -> InstallArgs {
+        use sha2::{Digest, Sha256};
+
+        let asset = "hugo_v1_linux_amd64";
+        let checksum = format!("{}  {asset}\n", hex::encode(Sha256::digest(b"12345678")));
+        for (path, body) in [
+            (format!("/v1/{asset}"), "12345678".to_owned()),
+            ("/v1/SHA256SUMS".to_owned(), checksum),
+        ] {
+            server
+                .mock_async(|when, then| {
+                    when.method(httpmock::Method::GET).path(path);
+                    then.status(200).body(body);
+                })
+                .await;
+        }
+        context.write_reference("hugo", "gohugoio", "hugo");
+        let reference_path = context.references_dir.join("hugo.yaml");
+        let mut reference: Reference =
+            serde_yaml::from_str(&std::fs::read_to_string(&reference_path).unwrap()).unwrap();
+        reference.spec.file.url = format!("{}/{{{{ .Version }}}}", server.base_url());
+        reference.spec.file.src = "hugo_{{ .Version }}_{{ .Os }}_{{ .Arch }}".to_owned();
+        reference.spec.checksum.check = true;
+        reference.spec.checksum.url = reference.spec.file.url.clone();
+        reference.spec.checksum.file = "SHA256SUMS".to_owned();
+        reference.spec.checksum.format = "sha256".to_owned();
+        std::fs::write(reference_path, serde_yaml::to_string(&reference).unwrap()).unwrap();
+        InstallArgs {
+            release: "hugo".to_owned(),
+            version: "v1".to_owned(),
+            api_version: "install/v1".to_owned(),
+            os: "linux".to_owned(),
+            arch: "amd64".to_owned(),
+            path: Some(context.home.join("bin")),
+            default: false,
+            force: false,
+        }
+    }
+
     impl TestContext {
         fn new() -> Self {
             let temp = tempfile::tempdir().unwrap();
@@ -761,6 +841,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn install_reports_each_step_in_order_and_again_on_reinstall() {
+        let server = httpmock::MockServer::start_async().await;
+        let context = TestContext::new();
+        let mut args = serve_hugo(&server, &context).await;
+        let cli = |args| Cli {
+            config: Some(context.config_path.clone()),
+            debug: false,
+            command: Commands::Install(args),
+        };
+
+        let output = Output::buffered(false, true);
+        run_with_api_base_io(cli(args), &server.base_url(), Some(&context.home), &output)
+            .await
+            .unwrap();
+        assert_in_order(
+            &output.contents(),
+            &[
+                "Installing \"hugo\"",
+                "Downloading files",
+                "100.0%",
+                "» File saved as:",
+                "» Creating symlink:",
+                "✓ Release installed",
+            ],
+        );
+        // The archive and the checksum share one bar.
+        assert_eq!(output.contents().matches("100.0%)\n").count(), 1);
+
+        args = serve_hugo(&server, &context).await;
+        args.default = true;
+        let output = Output::buffered(false, true);
+        run_with_api_base_io(cli(args), &server.base_url(), Some(&context.home), &output)
+            .await
+            .unwrap();
+        assert_in_order(
+            &output.contents(),
+            &[
+                "already installed",
+                "» Creating symlink:",
+                "✓ Release installed",
+            ],
+        );
+    }
+
+    fn assert_in_order(rendered: &str, expected: &[&str]) {
+        let mut rest = rendered;
+        for text in expected {
+            let at = rest.find(text);
+            let at = at.unwrap_or_else(|| panic!("{text:?} missing or early: {rendered:?}"));
+            rest = &rest[at + text.len()..];
+        }
+    }
+
+    #[tokio::test]
+    async fn output_failure_after_commit_reports_that_the_operation_completed() {
+        let server = httpmock::MockServer::start_async().await;
+        let context = TestContext::new();
+        let cli = Cli {
+            config: Some(context.config_path.clone()),
+            debug: false,
+            command: Commands::Install(serve_hugo(&server, &context).await),
+        };
+        let output = Output::with_writer(FailOn("Release installed"), false, false);
+
+        let error = run_with_api_base_io(cli, &server.base_url(), Some(&context.home), &output)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(error, crate::Error::Committed(_)), "{error:?}");
+        assert!(context.home.join("bin/hugo").exists());
+    }
+
+    #[tokio::test]
     async fn update_writes_context_around_definition_progress() {
         let server = httpmock::MockServer::start_async().await;
         let latest = crate::build_info::BUILD.version;
@@ -819,7 +972,21 @@ mod tests {
         assert!(definitions < progress, "{rendered:?}");
         assert!(rendered.contains("Current ri version"), "{rendered:?}");
         assert!(rendered.ends_with("✓ Done\n"), "{rendered:?}");
+
+        let cli = Cli {
+            config: Some(context.config_path.clone()),
+            debug: false,
+            command: Commands::UpdateDefinitions,
+        };
+        let output = Output::buffered(false, true);
+        run_with_api_base_io(cli, &server.base_url(), Some(&context.home), &output)
+            .await
+            .unwrap();
+        assert_in_order(
+            &output.contents(),
+            &["Updating reference definitions", "100.0%", "✓ Done"],
+        );
         releases.assert_async().await;
-        download.assert_async().await;
+        assert_eq!(download.calls_async().await, 2);
     }
 }

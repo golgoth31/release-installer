@@ -1,3 +1,5 @@
+mod common;
+
 use std::path::PathBuf;
 
 use assert_cmd::Command;
@@ -45,7 +47,7 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::cargo_bin("ri").unwrap();
+        let mut command = common::ri();
         command
             .env("HOME", &self.home)
             .arg("--config")
