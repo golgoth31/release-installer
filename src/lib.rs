@@ -12,6 +12,7 @@ pub mod go_yaml;
 pub mod install;
 pub mod logging;
 pub mod network;
+pub mod output;
 pub mod platform;
 pub mod release;
 pub mod remove;

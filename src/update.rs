@@ -15,7 +15,7 @@ use crate::fsutil::{cleanup_directories, existing_metadata, expand_home, remove_
 use crate::install::{InstallOptions, install_checked};
 use crate::platform::{host_arch, host_os};
 use crate::release::{Release, default_link_path, versioned_binary_path};
-use crate::{Error, Result, network};
+use crate::{Error, Result, network, output::Progress};
 
 const DEFINITIONS_ARCHIVE: &str = "ri-releases-definitions.tar.gz";
 const DEFINITION_MODE: u32 = 0o644;
@@ -27,7 +27,24 @@ pub struct UpdateOptions {
     pub force: bool,
 }
 
-/// Updates ri and hands over to the new version, or refreshes the definitions if ri is current.
+/// Steps of an update, as they happen.
+#[derive(Debug)]
+pub(crate) enum UpdateEvent<'a> {
+    /// Before `latest` is downloaded and installed.
+    Updating {
+        latest: &'a str,
+    },
+    /// ri is current; the definitions are refreshed next.
+    UpToDate,
+    DefinitionsUpdated,
+}
+
+pub(crate) struct UpdateHooks<'a, E> {
+    pub progress: Option<&'a Progress>,
+    pub on_event: E,
+}
+
+#[cfg(test)]
 pub(crate) async fn update(
     client: &reqwest::Client,
     config: &Config,
@@ -36,6 +53,38 @@ pub(crate) async fn update(
     api_base: &str,
     reexec: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
+    update_with_progress(
+        client,
+        config,
+        options,
+        home,
+        api_base,
+        UpdateHooks {
+            progress: None,
+            on_event: |_: UpdateEvent<'_>| Ok(()),
+        },
+        reexec,
+    )
+    .await
+}
+
+/// Updates ri and hands over to the new version, or refreshes the definitions if ri is current.
+pub(crate) async fn update_with_progress<E>(
+    client: &reqwest::Client,
+    config: &Config,
+    options: &UpdateOptions,
+    home: &Path,
+    api_base: &str,
+    hooks: UpdateHooks<'_, E>,
+    reexec: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()>
+where
+    E: FnMut(UpdateEvent<'_>) -> Result<()>,
+{
+    let UpdateHooks {
+        progress,
+        mut on_event,
+    } = hooks;
     let reference = myself_reference(config);
     let versions = network::github_versions_at(
         client,
@@ -60,10 +109,15 @@ pub(crate) async fn update(
             default: true,
             force: options.force,
         };
+        on_event(UpdateEvent::Updating { latest: &latest })?;
         // Checking the staged binary keeps a release that cannot run from replacing this one.
-        let installed = install_checked(&mut release, &install_options, home, async |binary| {
-            validate_executable_version(binary, &latest).await
-        })
+        let installed = install_checked(
+            &mut release,
+            &install_options,
+            home,
+            progress,
+            async |binary| validate_executable_version(binary, &latest).await,
+        )
         .await;
         match installed {
             Err(Error::Committed(leftovers)) => log::warn!("{leftovers}"),
@@ -73,7 +127,9 @@ pub(crate) async fn update(
         return reexec(&binary);
     }
 
-    update_definitions(client, config, LocalDefinitions::Discard).await
+    on_event(UpdateEvent::UpToDate)?;
+    update_definitions(client, config, LocalDefinitions::Discard, progress).await?;
+    on_event(UpdateEvent::DefinitionsUpdated)
 }
 
 /// Builds the arguments for the newly installed `ri`.
@@ -220,6 +276,7 @@ pub(crate) async fn update_definitions(
     client: &reqwest::Client,
     config: &Config,
     local: LocalDefinitions,
+    progress: Option<&Progress>,
 ) -> Result<()> {
     let destination = &config.references.dir;
     let parent = destination
@@ -237,7 +294,7 @@ pub(crate) async fn update_definitions(
         "{}/releases/download/latest/{DEFINITIONS_ARCHIVE}",
         config.references.repo.trim_end_matches('/')
     );
-    network::download(client, &url, &archive_path).await?;
+    network::download_with_progress(client, &url, &archive_path, progress).await?;
 
     let staged = transaction.path().join("references");
     std::fs::create_dir(&staged)?;
@@ -378,7 +435,7 @@ fn persistent_backup_path(transaction: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
 
@@ -387,17 +444,19 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::{
-        UpdateOptions, extract_definition_archive, remove_tree, replace_definitions, update,
+        UpdateEvent, UpdateHooks, UpdateOptions, extract_definition_archive, remove_tree,
+        replace_definitions, update, update_with_progress,
         validate_executable_version_with_timeout, validate_installed_binary,
         validate_update_version,
     };
     use crate::build_info::BUILD;
     use crate::config::Config;
     use crate::definitions::{Reference, load_installed, load_reference};
+    use crate::output::Output;
     use crate::release::Release;
     use crate::{Error, Result};
 
-    fn definitions_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn definitions_archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let encoder = GzEncoder::new(Vec::new(), Compression::default());
         let mut builder = tar::Builder::new(encoder);
         for (name, contents) in entries {
@@ -662,6 +721,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn definitions_update_renders_progress_when_requested() {
+        let server = httpmock::MockServer::start_async().await;
+        let latest = BUILD.version.to_owned();
+        let releases = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/repos/golgoth31/release-installer/releases")
+                    .query_param("per_page", "1");
+                then.status(200)
+                    .json_body(serde_json::json!([{ "tag_name": latest }]));
+            })
+            .await;
+        let archive = definitions_archive(&[("hugo.yaml", reference_yaml("hugo").as_bytes())]);
+        let download = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/releases/download/latest/ri-releases-definitions.tar.gz");
+                then.status(200).body(archive);
+            })
+            .await;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let config = test_config(&home, "https://artifacts.example.test", &server.base_url());
+        let output = Output::buffered(false, true);
+        let progress = output.progress();
+        let mut events = Vec::new();
+
+        update_with_progress(
+            &crate::network::client().unwrap(),
+            &config,
+            &UpdateOptions {
+                path: temp.path().join("bin"),
+                force: false,
+            },
+            &home,
+            &server.base_url(),
+            UpdateHooks {
+                progress: Some(&progress),
+                on_event: |event: UpdateEvent<'_>| {
+                    events.push(format!("{event:?}"));
+                    Ok(())
+                },
+            },
+            no_reexec,
+        )
+        .await
+        .unwrap();
+
+        let rendered = output.contents();
+        assert!(rendered.contains("\r\u{1b}[K["), "{rendered:?}");
+        assert!(rendered.contains("100.0%"), "{rendered:?}");
+        assert_eq!(events, ["UpToDate", "DefinitionsUpdated"]);
+        releases.assert_async().await;
+        download.assert_async().await;
+    }
+
+    #[tokio::test]
     async fn self_update_installs_and_reexecs_definitions_only() {
         let api_server = httpmock::MockServer::start_async().await;
         let artifact_server = httpmock::MockServer::start_async().await;
@@ -710,8 +827,11 @@ mod tests {
         let previous = write_previous_definitions(&config);
         let bin = temp.path().join("bin");
         let mut reexecuted = None;
+        let output = Output::buffered(false, true);
+        let progress = output.progress();
+        let mut events = Vec::new();
 
-        update(
+        update_with_progress(
             &crate::network::client().unwrap(),
             &config,
             &UpdateOptions {
@@ -720,6 +840,13 @@ mod tests {
             },
             &home,
             &api_server.base_url(),
+            UpdateHooks {
+                progress: Some(&progress),
+                on_event: |event: UpdateEvent<'_>| {
+                    events.push(format!("{event:?}"));
+                    Ok(())
+                },
+            },
             |path| {
                 reexecuted = Some(path.to_path_buf());
                 Ok(())
@@ -729,6 +856,8 @@ mod tests {
         .unwrap();
 
         let expected_binary = bin.join(format!("ri_{latest}"));
+        assert_eq!(events, [format!("Updating {{ latest: {latest:?} }}")]);
+        assert!(output.contents().contains("100.0%"));
         assert_eq!(reexecuted.as_ref(), Some(&expected_binary));
         assert_eq!(std::fs::read(&expected_binary).unwrap(), binary);
         let manifest = config

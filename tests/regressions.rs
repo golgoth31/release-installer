@@ -4,7 +4,6 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use assert_cmd::Command;
 use common::{definitions_archive, reference_yaml};
 use predicates::prelude::*;
 use predicates::str::contains;
@@ -89,11 +88,7 @@ impl Fixture {
     }
 
     fn ri(&self, args: &[&str]) -> assert_cmd::assert::Assert {
-        Command::cargo_bin("ri")
-            .unwrap()
-            .env("HOME", &self.home)
-            .args(args)
-            .assert()
+        common::ri().env("HOME", &self.home).args(args).assert()
     }
 
     fn install(&self, name: &str, version: &str) {
@@ -550,8 +545,7 @@ async fn init_creates_a_missing_configuration_file() {
     std::fs::remove_dir_all(fixture.state()).unwrap();
 
     // The proxy setting keeps this test off the network, so the download itself fails.
-    Command::cargo_bin("ri")
-        .unwrap()
+    common::ri()
         .env("HOME", &fixture.home)
         .env("HTTPS_PROXY", "http://127.0.0.1:9")
         .arg("init")

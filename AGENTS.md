@@ -8,6 +8,7 @@
 - `src/config.rs`, `src/definitions.rs`, `src/release.rs`: configuration, YAML models, and per-release paths.
 - `src/install.rs`, `src/remove.rs`, `src/update.rs`: transactional operations.
 - `src/archive.rs`, `src/xar.rs`, `src/fsutil.rs`, `src/network.rs`, `src/template.rs`: supporting I/O.
+- `src/output.rs`: terminal output, color and download progress.
 - `src/go_yaml.rs`: YAML output that is byte-compatible with the former Go implementation.
 - `tests/`: integration tests. Unit tests live next to the code they need private access to.
 
