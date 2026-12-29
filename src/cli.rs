@@ -1,4 +1,3 @@
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Parser, Subcommand};
@@ -10,8 +9,6 @@ use crate::platform::{host_arch, host_os};
 use crate::release::Release;
 use crate::update::LocalDefinitions;
 use crate::{Error, Result};
-
-const DEFINITIONS_UPDATED: &str = "Updating reference definitions\n✓ Done\n";
 
 #[derive(Debug, Parser)]
 #[command(name = "ri", about = "A tool to download and install binaries")]
@@ -113,21 +110,32 @@ pub struct CleanArgs {
 }
 
 pub async fn run(cli: Cli) -> crate::Result<()> {
-    let output = run_with_api_base(cli, crate::network::GITHUB_API_BASE, None).await?;
-    let stdout = std::io::stdout();
-    let mut lock = stdout.lock();
-    lock.write_all(output.as_bytes())?;
-    lock.flush()?;
+    let output = crate::output::Output::stdout();
+    run_with_api_base_io(cli, crate::network::GITHUB_API_BASE, None, &output).await?;
+    output.finish()?;
     Ok(())
 }
 
+#[cfg(test)]
 async fn run_with_api_base(
     cli: Cli,
     api_base: &str,
     isolated_home: Option<&Path>,
 ) -> Result<String> {
+    let output = crate::output::Output::buffered(false, false);
+    run_with_api_base_io(cli, api_base, isolated_home, &output).await?;
+    Ok(output.contents())
+}
+
+async fn run_with_api_base_io(
+    cli: Cli,
+    api_base: &str,
+    isolated_home: Option<&Path>,
+    output: &crate::output::Output,
+) -> Result<()> {
     if matches!(&cli.command, Commands::Version) {
-        return Ok(version());
+        output.write(&version())?;
+        return Ok(());
     }
 
     let home = match isolated_home {
@@ -140,7 +148,7 @@ async fn run_with_api_base(
     match cli.command {
         Commands::Init => {
             let default_file = cli.config.is_none().then(|| Config::default_file(&home));
-            init(&config, &home, default_file.as_deref()).await
+            init(&config, &home, default_file.as_deref(), output).await
         }
         Commands::Install(args) => {
             if args.version.trim().is_empty() {
@@ -155,8 +163,30 @@ async fn run_with_api_base(
                 default: args.default,
                 force: args.force,
             };
-            let report = crate::install::install_with_report(&mut release, &options, &home).await?;
-            Ok(install_output(&report))
+            let progress = output.progress();
+            let report = crate::install::install_with_report_with_progress(
+                &mut release,
+                &options,
+                &home,
+                Some(&progress),
+                |event| {
+                    match event {
+                        crate::install::InstallEvent::Start(report) => {
+                            output.write(&install_start_output(report))?
+                        }
+                        crate::install::InstallEvent::FileSaved(report) => {
+                            output.write(&install_file_saved_output(report))?
+                        }
+                        crate::install::InstallEvent::DefaultLink(report) => {
+                            output.write(&install_default_link_output(report))?
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+            output.write(&install_finish_output(&report))?;
+            Ok(())
         }
         Commands::Update(args) => {
             let options = crate::update::UpdateOptions {
@@ -165,27 +195,67 @@ async fn run_with_api_base(
             };
             let client = crate::network::client()?;
             let args = crate::update::reexec_args(cli.config.as_deref(), cli.debug);
-            crate::update::update(&client, &config, &options, &home, api_base, |binary| {
-                crate::update::reexec(binary, &args)
-            })
-            .await?;
-            Ok(format!(
-                "\n» Current ri version: {}\nNo need to update ri binary\n{DEFINITIONS_UPDATED}",
+            output.write(&format!(
+                "\n» Current ri version: {}\n",
                 crate::build_info::BUILD.version
-            ))
+            ))?;
+            let progress = output.progress();
+            crate::update::update_with_progress(
+                &client,
+                &config,
+                &options,
+                &home,
+                api_base,
+                crate::update::UpdateHooks {
+                    progress: Some(&progress),
+                    before_definitions: || {
+                        output.write(
+                            "No need to update ri binary\nUpdating reference definitions\n",
+                        )?;
+                        Ok(())
+                    },
+                    after_definitions: || {
+                        output.write("✓ Done\n")?;
+                        Ok(())
+                    },
+                },
+                |binary| crate::update::reexec(binary, &args),
+            )
+            .await?;
+            Ok(())
         }
         Commands::UpdateDefinitions => {
             let client = crate::network::client()?;
-            crate::update::update_definitions(&client, &config, LocalDefinitions::Discard).await?;
-            Ok(DEFINITIONS_UPDATED.to_owned())
+            output.write("Updating reference definitions\n")?;
+            let progress = output.progress();
+            crate::update::update_definitions_with_progress(
+                &client,
+                &config,
+                LocalDefinitions::Discard,
+                Some(&progress),
+            )
+            .await?;
+            output.write("✓ Done\n")?;
+            Ok(())
         }
-        Commands::Clean(args) => clean(&config, &args),
-        Commands::List(args) => list(&config, &args, api_base).await,
-        Commands::Version => Ok(version()),
+        Commands::Clean(args) => {
+            let rendered = clean(&config, &args)?;
+            output.write(&rendered)?;
+            Ok(())
+        }
+        Commands::List(args) => {
+            let rendered = list(&config, &args, api_base).await?;
+            output.write(&rendered)?;
+            Ok(())
+        }
+        Commands::Version => {
+            output.write(&version())?;
+            Ok(())
+        }
     }
 }
 
-fn install_output(report: &crate::install::InstallReport) -> String {
+fn install_start_output(report: &crate::install::InstallReport) -> String {
     let mut output = format!(
         "Installing {:?}\n» Requested:\n»   Version: {}\n»   OS:      {}\n»   Arch:    {}\n»   Default: {}\n»   Path:    {}\n",
         report.release_name,
@@ -208,16 +278,25 @@ fn install_output(report: &crate::install::InstallReport) -> String {
             "» Archive file:  {}\n  Downloading files\n",
             report.archive_url
         ));
-        output.push_str(&format!(
-            "» File saved as: {}\n",
-            report.binary_destination.display()
-        ));
     }
+    output
+}
+
+fn install_file_saved_output(report: &crate::install::InstallReport) -> String {
+    format!("» File saved as: {}\n", report.binary_destination.display())
+}
+
+fn install_default_link_output(report: &crate::install::InstallReport) -> String {
+    format!(
+        "\n» Creating symlink: {}\n",
+        report.link_destination.display()
+    )
+}
+
+fn install_finish_output(report: &crate::install::InstallReport) -> String {
+    let mut output = String::new();
     if report.default {
-        output.push_str(&format!(
-            "\n» Creating symlink: {}\n\n✓ Done\n",
-            report.link_destination.display()
-        ));
+        output.push_str("\n✓ Done\n");
     }
     output.push_str("\n✓ Release installed\n");
     output
@@ -402,7 +481,13 @@ fn format_version(version: &str, default: Option<&str>, noformat: bool) -> Strin
     }
 }
 
-async fn init(config: &Config, home: &Path, default_file: Option<&Path>) -> Result<String> {
+async fn init(
+    config: &Config,
+    home: &Path,
+    default_file: Option<&Path>,
+    output: &crate::output::Output,
+) -> Result<()> {
+    output.write("Initializing release-installer\n  Create Directory\n")?;
     if let Some(path) = default_file
         && !path.try_exists()?
     {
@@ -410,27 +495,62 @@ async fn init(config: &Config, home: &Path, default_file: Option<&Path>) -> Resu
     }
     std::fs::create_dir_all(&config.releases.dir)
         .map_err(|error| Error::Io(error).at(&config.releases.dir))?;
+    output.write("✓ Done\n  Downloading references\n")?;
     let client = crate::network::client()?;
-    crate::update::update_definitions(&client, config, LocalDefinitions::Keep).await?;
-    Ok(
-        "Initializing release-installer\n  Create Directory\n✓ Done\n  Downloading references\n"
-            .to_owned(),
+    let progress = output.progress();
+    crate::update::update_definitions_with_progress(
+        &client,
+        config,
+        LocalDefinitions::Keep,
+        Some(&progress),
     )
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{
+        path::PathBuf,
+        sync::{Arc, Mutex},
+    };
 
-    use super::{Cli, Commands, ListArgs, run_with_api_base};
+    use super::{
+        Cli, Commands, InstallArgs, ListArgs, UpdateArgs, run_with_api_base, run_with_api_base_io,
+    };
     use crate::config::Config;
     use crate::definitions::Reference;
+    use crate::output::Output;
 
     struct TestContext {
         _temp: tempfile::TempDir,
         home: PathBuf,
         config_path: PathBuf,
         references_dir: PathBuf,
+    }
+
+    struct LinkObserver {
+        link: PathBuf,
+        buffer: Arc<Mutex<Vec<u8>>>,
+        activated: Arc<Mutex<Option<bool>>>,
+    }
+
+    impl std::io::Write for LinkObserver {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.buffer.lock().unwrap().extend_from_slice(bytes);
+            let buffer = self.buffer.lock().unwrap();
+            let rendered = String::from_utf8_lossy(&buffer).into_owned();
+            drop(buffer);
+            let mut activated = self.activated.lock().unwrap();
+            if activated.is_none() && rendered.contains("Creating symlink") {
+                *activated = Some(self.link.symlink_metadata().is_ok());
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     impl TestContext {
@@ -536,5 +656,170 @@ mod tests {
 
         assert_eq!(output, "");
         mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn init_renders_download_progress_on_terminal_output() {
+        let server = httpmock::MockServer::start_async().await;
+        let reference = include_bytes!("../tests/fixtures/reference.yaml");
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(reference.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "hugo.yaml", &reference[..])
+            .unwrap();
+        let archive = builder.into_inner().unwrap().finish().unwrap();
+        let mock = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/releases/download/latest/ri-releases-definitions.tar.gz");
+                then.status(200).body(archive);
+            })
+            .await;
+        let context = TestContext::new();
+        let mut config = Config::load(Some(&context.config_path), &context.home).unwrap();
+        config.references.repo = server.base_url();
+        std::fs::write(
+            &context.config_path,
+            serde_yaml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        let cli = Cli {
+            config: Some(context.config_path.clone()),
+            debug: false,
+            command: Commands::Init,
+        };
+        let output = Output::buffered(false, true);
+
+        run_with_api_base_io(cli, &server.base_url(), Some(&context.home), &output)
+            .await
+            .unwrap();
+
+        let rendered = output.contents();
+        assert!(rendered.contains("\r\u{1b}[K["), "{rendered:?}");
+        assert!(rendered.contains("100.0%"), "{rendered:?}");
+        assert!(rendered.contains("Downloading references"), "{rendered:?}");
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn install_renders_download_progress_on_terminal_output() {
+        let server = httpmock::MockServer::start_async().await;
+        let mock = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/v1/hugo_v1_linux_amd64");
+                then.status(200).body("12345678");
+            })
+            .await;
+        let context = TestContext::new();
+        context.write_reference("hugo", "gohugoio", "hugo");
+        let reference_path = context.references_dir.join("hugo.yaml");
+        let mut reference: Reference =
+            serde_yaml::from_str(&std::fs::read_to_string(&reference_path).unwrap()).unwrap();
+        reference.spec.file.url = format!("{}/{{{{ .Version }}}}", server.base_url());
+        reference.spec.checksum.check = false;
+        std::fs::write(reference_path, serde_yaml::to_string(&reference).unwrap()).unwrap();
+        let cli = Cli {
+            config: Some(context.config_path.clone()),
+            debug: false,
+            command: Commands::Install(InstallArgs {
+                release: "hugo".to_owned(),
+                version: "v1".to_owned(),
+                api_version: "install/v1".to_owned(),
+                os: "linux".to_owned(),
+                arch: "amd64".to_owned(),
+                path: Some(context.home.join("bin")),
+                default: false,
+                force: false,
+            }),
+        };
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let activated = Arc::new(Mutex::new(None));
+        let output = Output::with_writer(
+            LinkObserver {
+                link: context.home.join("bin/hugo"),
+                buffer: Arc::clone(&buffer),
+                activated: Arc::clone(&activated),
+            },
+            false,
+            true,
+        );
+
+        run_with_api_base_io(cli, &server.base_url(), Some(&context.home), &output)
+            .await
+            .unwrap();
+
+        let rendered = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert!(rendered.contains("\r\u{1b}[K["), "{rendered:?}");
+        assert!(rendered.contains("100.0%"), "{rendered:?}");
+        assert_eq!(*activated.lock().unwrap(), Some(false));
+        mock.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn update_writes_context_around_definition_progress() {
+        let server = httpmock::MockServer::start_async().await;
+        let latest = crate::build_info::BUILD.version;
+        let releases = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/repos/golgoth31/release-installer/releases")
+                    .query_param("per_page", "1");
+                then.status(200)
+                    .json_body(serde_json::json!([{ "tag_name": latest }]));
+            })
+            .await;
+        let reference = include_bytes!("../tests/fixtures/reference.yaml");
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut builder = tar::Builder::new(encoder);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(reference.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "hugo.yaml", &reference[..])
+            .unwrap();
+        let archive = builder.into_inner().unwrap().finish().unwrap();
+        let download = server
+            .mock_async(|when, then| {
+                when.method(httpmock::Method::GET)
+                    .path("/releases/download/latest/ri-releases-definitions.tar.gz");
+                then.status(200).body(archive);
+            })
+            .await;
+        let context = TestContext::new();
+        let mut config = Config::load(Some(&context.config_path), &context.home).unwrap();
+        config.references.repo = server.base_url();
+        std::fs::write(
+            &context.config_path,
+            serde_yaml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+        let cli = Cli {
+            config: Some(context.config_path.clone()),
+            debug: false,
+            command: Commands::Update(UpdateArgs {
+                path: Some(context.home.join("bin")),
+                force: false,
+            }),
+        };
+        let output = Output::buffered(false, true);
+
+        run_with_api_base_io(cli, &server.base_url(), Some(&context.home), &output)
+            .await
+            .unwrap();
+
+        let rendered = output.contents();
+        let progress = rendered.find("\r\u{1b}[K[").unwrap();
+        let definitions = rendered.find("Updating reference definitions").unwrap();
+        assert!(definitions < progress, "{rendered:?}");
+        assert!(rendered.contains("Current ri version"), "{rendered:?}");
+        assert!(rendered.ends_with("✓ Done\n"), "{rendered:?}");
+        releases.assert_async().await;
+        download.assert_async().await;
     }
 }

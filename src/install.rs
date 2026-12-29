@@ -11,7 +11,7 @@ use crate::fsutil::{
     ensure_relative, existing_metadata, expand_home, remove_tree, rename,
 };
 use crate::release::{Release, ReleasePaths, default_link_path, versioned_binary_path};
-use crate::{Error, Result, archive, network, template};
+use crate::{Error, Result, archive, network, output::Progress, template};
 
 const MANIFEST_MODE: u32 = 0o600;
 
@@ -22,6 +22,12 @@ pub struct InstallOptions {
     pub path: PathBuf,
     pub default: bool,
     pub force: bool,
+}
+
+pub(crate) enum InstallEvent<'a> {
+    Start(&'a InstallReport),
+    FileSaved(&'a InstallReport),
+    DefaultLink(&'a InstallReport),
 }
 
 pub(crate) struct InstallReport {
@@ -69,16 +75,24 @@ pub async fn install(release: &mut Release, options: &InstallOptions, home: &Pat
         .map(|_| ())
 }
 
-/// Installs a release after `check` accepts the binary, which it sees before activation.
-pub(crate) async fn install_checked(
+pub(crate) async fn install_checked_with_progress(
     release: &mut Release,
     options: &InstallOptions,
     home: &Path,
+    progress: Option<&Progress>,
     check: impl AsyncFnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
-    install_with(release, options, home, check, DefaultIo::REAL)
-        .await
-        .map(|_| ())
+    install_with(
+        release,
+        options,
+        home,
+        check,
+        DefaultIo::REAL,
+        progress,
+        |_| Ok(()),
+    )
+    .await
+    .map(|_| ())
 }
 
 pub(crate) async fn install_with_report(
@@ -86,7 +100,26 @@ pub(crate) async fn install_with_report(
     options: &InstallOptions,
     home: &Path,
 ) -> Result<InstallReport> {
-    install_with(release, options, home, async |_| Ok(()), DefaultIo::REAL).await
+    install_with_report_with_progress(release, options, home, None, |_| Ok(())).await
+}
+
+pub(crate) async fn install_with_report_with_progress(
+    release: &mut Release,
+    options: &InstallOptions,
+    home: &Path,
+    progress: Option<&Progress>,
+    on_event: impl FnMut(InstallEvent<'_>) -> Result<()>,
+) -> Result<InstallReport> {
+    install_with(
+        release,
+        options,
+        home,
+        async |_| Ok(()),
+        DefaultIo::REAL,
+        progress,
+        on_event,
+    )
+    .await
 }
 
 /// Order matters: everything that can fail without touching the installation comes first.
@@ -102,6 +135,8 @@ async fn install_with(
     home: &Path,
     check: impl AsyncFnOnce(&Path) -> Result<()>,
     default_io: DefaultIo,
+    progress: Option<&Progress>,
+    mut on_event: impl FnMut(InstallEvent<'_>) -> Result<()>,
 ) -> Result<InstallReport> {
     let plan = InstallPlan::new(release, options, home)?;
     let existing = preflight_existing(&plan, options.force)?;
@@ -116,15 +151,15 @@ async fn install_with(
 
     if let Some(installed) = existing {
         check(&plan.binary_destination).await?;
-        release.installed = reuse_existing(&plan, installed, home, default_io)?;
-        return Ok(InstallReport::new(
-            &plan,
-            &release.installed,
-            true,
-            default_activated,
-        ));
+        let report = InstallReport::new(&plan, &installed, true, default_activated);
+        on_event(InstallEvent::Start(&report))?;
+        release.installed =
+            reuse_existing(&plan, installed, home, default_io, &report, &mut on_event)?;
+        return Ok(report);
     }
 
+    let report = InstallReport::new(&plan, &plan.installed, false, default_activated);
+    on_event(InstallEvent::Start(&report))?;
     create_link_base(&plan)?;
     create_relative_parent(&plan.link_base, &plan.binary_destination)?;
     if default_activated {
@@ -140,12 +175,12 @@ async fn install_with(
     if let Some(checksum) = &plan.checksum {
         let file = staging.path().join("checksum").join(&checksum.relative);
         tokio::try_join!(
-            network::download(&client, &plan.asset_url, &asset),
-            network::download(&client, &checksum.url, &file),
+            network::download_with_progress(&client, &plan.asset_url, &asset, progress),
+            network::download_with_progress(&client, &checksum.url, &file, progress),
         )?;
         verify_checksum(&asset, &file, &plan.asset_relative, checksum.format)?;
     } else {
-        network::download(&client, &plan.asset_url, &asset).await?;
+        network::download_with_progress(&client, &plan.asset_url, &asset, progress).await?;
     }
 
     let staged_binary = staging.path().join("binary");
@@ -176,7 +211,14 @@ async fn install_with(
         rename,
     )?;
 
+    if let Err(error) = on_event(InstallEvent::FileSaved(&report)) {
+        return Err(pending.fail_and_rollback(error));
+    }
+
     let link_backup = if default_activated {
+        if let Err(error) = on_event(InstallEvent::DefaultLink(&report)) {
+            return Err(pending.fail_and_rollback(error));
+        }
         match activate_default(&plan, home, default_io) {
             Ok(backup) => Some(backup),
             Err(error) => return Err(pending.fail_and_rollback(error)),
@@ -185,7 +227,6 @@ async fn install_with(
         None
     };
 
-    let report = InstallReport::new(&plan, &plan.installed, false, default_activated);
     commit_install(pending, link_backup)?;
     release.installed = plan.installed;
     Ok(report)
@@ -240,6 +281,8 @@ fn reuse_existing(
     mut installed: InstalledRelease,
     home: &Path,
     default_io: DefaultIo,
+    report: &InstallReport,
+    mut on_event: impl FnMut(InstallEvent<'_>) -> Result<()>,
 ) -> Result<InstalledRelease> {
     if !plan.default_requested {
         return Ok(installed);
@@ -247,6 +290,7 @@ fn reuse_existing(
 
     if installed.spec.default {
         create_link_parent(plan)?;
+        on_event(InstallEvent::DefaultLink(report))?;
         let backup = activate_default(plan, home, default_io)?;
         backup.cleanup().map_err(Error::committed)?;
         return Ok(installed);
@@ -260,6 +304,9 @@ fn reuse_existing(
     let (_staging, staged_manifest) = stage_manifest(&plan.paths.install_dir, &manifest_bytes)?;
     ensure_parent_within(&plan.paths.install_dir, &plan.paths.version_file)?;
     let pending = PendingSwap::activate(&[manifest_swap(plan, &staged_manifest)], rename)?;
+    if let Err(error) = on_event(InstallEvent::DefaultLink(report)) {
+        return Err(pending.fail_and_rollback(error));
+    }
     let backup = match activate_default(plan, home, default_io) {
         Ok(backup) => backup,
         Err(error) => return Err(pending.fail_and_rollback(error)),
@@ -1262,7 +1309,16 @@ mod tests {
                 Err(std::io::Error::other("injected link restoration failure").into())
             },
         };
-        let result = install_with(&mut release, &options, &home, async |_| Ok(()), faults).await;
+        let result = install_with(
+            &mut release,
+            &options,
+            &home,
+            async |_| Ok(()),
+            faults,
+            None,
+            |_| Ok(()),
+        )
+        .await;
 
         let error = match result {
             Ok(_) => panic!("default-link double fault unexpectedly succeeded"),
@@ -1643,7 +1699,16 @@ mod tests {
             write_file: fail_default_file_write,
             ..DefaultIo::REAL
         };
-        let result = install_with(&mut v2, &options, &home, async |_| Ok(()), faults).await;
+        let result = install_with(
+            &mut v2,
+            &options,
+            &home,
+            async |_| Ok(()),
+            faults,
+            None,
+            |_| Ok(()),
+        )
+        .await;
 
         assert!(result.is_err());
         assert_eq!(std::fs::read(&v2.paths.version_file).ok(), manifest);
