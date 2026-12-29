@@ -1687,6 +1687,7 @@ dependencies = [
  "httpmock",
  "log",
  "predicates",
+ "quick-xml",
  "reqwest",
  "serde",
  "serde_json",
@@ -1697,7 +1698,6 @@ dependencies = [
  "thiserror 2.0.27",
  "tokio",
  "walkdir",
- "xara",
  "zip",
 ]
 
@@ -2687,19 +2687,6 @@ dependencies = [
  "rusticata-macros",
  "thiserror 1.0.69",
  "time",
-]
-
-[[package]]
-name = "xara"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1044e49c37f13414155940227814d162f1eaa066c631ef53e8fc0474db99a954"
-dependencies = [
- "base64 0.23.1",
- "byteorder",
- "flate2",
- "quick-xml",
- "thiserror 2.0.27",
 ]
 
 [[package]]

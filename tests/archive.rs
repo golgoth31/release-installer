@@ -302,23 +302,80 @@ fn package_accepts_xar_gzip_payload_encoding() {
         content: b"xar-gzip-binary",
         mode: REGULAR_FILE,
     }]);
+    // `xar` itself writes a zlib stream under this encoding name.
+    for payload in [gzip_bytes(&cpio), zlib_bytes(&cpio)] {
+        let package = write_fixture(
+            dir.path(),
+            "hugo.pkg",
+            &xar_package(
+                &payload,
+                0,
+                payload.len() as u64,
+                cpio.len() as u64,
+                "application/x-gzip",
+            ),
+        );
+        let destination = dir.path().join("hugo");
+
+        extract_pkg_file(&package, "hugo", &destination).unwrap();
+
+        assert_eq!(std::fs::read(destination).unwrap(), b"xar-gzip-binary");
+    }
+}
+
+/// The table of contents of the published Hugo packages, reduced to the parts that matter:
+/// every file repeats its `<name>`, and extended attributes have a `<name>` and data of their own.
+#[test]
+fn package_accepts_repeated_names_and_extended_attributes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cpio = odc_cpio(&[OdcEntry {
+        name: "./hugo",
+        content: b"signed-pkg-binary",
+        mode: REGULAR_FILE,
+    }]);
     let payload = gzip_bytes(&cpio);
-    let package = write_fixture(
-        dir.path(),
-        "hugo.pkg",
-        &xar_package(
-            &payload,
-            0,
-            payload.len() as u64,
-            cpio.len() as u64,
-            "application/x-gzip",
-        ),
+    let length = payload.len();
+    let toc = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<xar>
+ <toc>
+  <checksum style="sha1"><offset>0</offset><size>20</size></checksum>
+  <file id="3">
+   <data>
+    <length>1</length><offset>0</offset><size>1</size>
+    <encoding style="application/x-gzip"/>
+   </data>
+   <type>file</type>
+   <name>PackageInfo</name>
+   <name>PackageInfo</name>
+  </file>
+  <file id="2">
+   <data>
+    <length>{length}</length>
+    <encoding style="application/octet-stream"/>
+    <offset>0</offset>
+    <size>{length}</size>
+   </data>
+   <ea id="0">
+    <length>11</length>
+    <encoding style="application/x-gzip"/>
+    <offset>999</offset>
+    <size>11</size>
+    <name>com.apple.provenance</name>
+   </ea>
+   <type>file</type>
+   <name>Payload</name>
+   <name>Payload</name>
+  </file>
+ </toc>
+</xar>"#
     );
+    let package = write_fixture(dir.path(), "hugo.pkg", &xar_with_toc(&toc, &payload));
     let destination = dir.path().join("hugo");
 
     extract_pkg_file(&package, "hugo", &destination).unwrap();
 
-    assert_eq!(std::fs::read(destination).unwrap(), b"xar-gzip-binary");
+    assert_eq!(std::fs::read(destination).unwrap(), b"signed-pkg-binary");
 }
 
 #[test]
@@ -399,9 +456,36 @@ fn overflowing_xar_offset_returns_an_error() {
 }
 
 #[test]
+fn payload_with_a_wrong_declared_size_returns_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let cpio = odc_cpio(&[OdcEntry {
+        name: "hugo",
+        content: b"x",
+        mode: REGULAR_FILE,
+    }]);
+    let destination = dir.path().join("hugo");
+
+    for size in [cpio.len() - 1, cpio.len() + 1] {
+        let contents = xar_package(
+            &cpio,
+            0,
+            cpio.len() as u64,
+            size as u64,
+            "application/octet-stream",
+        );
+        let package = write_fixture(dir.path(), "bad.pkg", &contents);
+
+        let error = extract_pkg_file(&package, "hugo", &destination).unwrap_err();
+
+        assert!(error.to_string().contains("declared size"), "{error}");
+        assert!(!destination.exists());
+    }
+}
+
+#[test]
 fn xar_payload_size_limit_is_enforced() {
     let dir = tempfile::tempdir().unwrap();
-    let declared_size = xara::DEFAULT_MAX_FILE_SIZE + 1;
+    let declared_size = ri::xar::MAX_FILE_SIZE + 1;
     let package = write_fixture(
         dir.path(),
         "bad.pkg",
@@ -418,7 +502,7 @@ fn xar_payload_size_limit_is_enforced() {
         message,
         format!(
             "entry declares {declared_size} uncompressed bytes, over the limit of {}",
-            xara::DEFAULT_MAX_FILE_SIZE
+            ri::xar::MAX_FILE_SIZE
         )
     );
     assert!(!destination.exists());

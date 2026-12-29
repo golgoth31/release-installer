@@ -7,7 +7,7 @@
 - `src/main.rs`, `src/cli.rs`: entry point, `clap` commands and their output.
 - `src/config.rs`, `src/definitions.rs`, `src/release.rs`: configuration, YAML models, and per-release paths.
 - `src/install.rs`, `src/remove.rs`, `src/update.rs`: transactional operations.
-- `src/archive.rs`, `src/fsutil.rs`, `src/network.rs`, `src/template.rs`: supporting I/O.
+- `src/archive.rs`, `src/xar.rs`, `src/fsutil.rs`, `src/network.rs`, `src/template.rs`: supporting I/O.
 - `src/go_yaml.rs`: YAML output that is byte-compatible with the former Go implementation.
 - `tests/`: integration tests. Unit tests live next to the code they need private access to.
 

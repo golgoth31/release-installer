@@ -136,6 +136,10 @@ pub fn xar_package(
          <length>{length}</length><offset>{offset}</offset><size>{size}</size>\
          </data><name>Payload</name><type>file</type></file></toc></xar>"
     );
+    xar_with_toc(&toc, stored_payload)
+}
+
+pub fn xar_with_toc(toc: &str, heap: &[u8]) -> Vec<u8> {
     let compressed_toc = zlib_bytes(toc.as_bytes());
     let mut package = Vec::new();
     package.extend_from_slice(b"xar!");
@@ -145,7 +149,7 @@ pub fn xar_package(
     package.extend_from_slice(&(toc.len() as u64).to_be_bytes());
     package.extend_from_slice(&0u32.to_be_bytes());
     package.extend_from_slice(&compressed_toc);
-    package.extend_from_slice(stored_payload);
+    package.extend_from_slice(heap);
     package
 }
 

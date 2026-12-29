@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 
 use flate2::read::GzDecoder;
 
-use crate::{Error, Result, fsutil};
+use crate::{Error, Result, fsutil, xar};
 
 pub(crate) const BINARY_MODE: u32 = 0o750;
 const ODC_HEADER_SIZE: u64 = 76;
@@ -47,23 +47,7 @@ pub fn extract_archive(archive: &Path, member: impl AsRef<Path>, destination: &P
 /// Unlike archives, packages are searched by basename and the first match wins: definitions
 /// do not know the install location inside a package.
 pub fn extract_pkg_file(package: &Path, file_name: &str, destination: &Path) -> Result<()> {
-    let file = File::open(package)?;
-    let mut xar = xara::XarArchive::open(file).map_err(archive_error)?;
-    xar.set_max_file_size(Some(xara::DEFAULT_MAX_FILE_SIZE));
-
-    let payload_metadata = xar
-        .files()
-        .iter()
-        .find(|file| file.name == "Payload")
-        .cloned()
-        .ok_or_else(|| Error::Archive("missing XAR Payload".to_owned()))?;
-    if payload_metadata.file_type != xara::XarFileType::File {
-        return Err(Error::Archive(
-            "XAR Payload is not a regular file".to_owned(),
-        ));
-    }
-
-    let payload = xar.read_file(&payload_metadata).map_err(archive_error)?;
+    let payload = xar::read_file(File::open(package)?, "Payload")?;
     let payload = decode_payload(payload)?;
     let content = find_cpio_file(&payload, file_name)?;
     fsutil::atomic_write(destination, &payload[content], BINARY_MODE)
@@ -196,12 +180,12 @@ fn decode_payload(payload: Vec<u8>) -> Result<Vec<u8>> {
     let decoder = GzDecoder::new(payload.as_slice());
     let mut decoded = Vec::new();
     decoder
-        .take(xara::DEFAULT_MAX_FILE_SIZE + 1)
+        .take(xar::MAX_FILE_SIZE + 1)
         .read_to_end(&mut decoded)
         .map_err(archive_error)?;
     if u64::try_from(decoded.len())
         .map_err(|_| Error::Archive("decoded payload size overflow".to_owned()))?
-        > xara::DEFAULT_MAX_FILE_SIZE
+        > xar::MAX_FILE_SIZE
     {
         return Err(Error::Archive(
             "decoded XAR Payload is too large".to_owned(),

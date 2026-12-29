@@ -17,5 +17,6 @@ pub mod release;
 pub mod remove;
 pub mod template;
 pub mod update;
+pub mod xar;
 
 pub use error::{Error, Result};
