@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.3.0](https://github.com/golgoth31/release-installer/compare/v2.2.1...v2.3.0) (2026-12-29)
+
+
+### Features
+
+* rewrite release-installer in Rust ([#93](https://github.com/golgoth31/release-installer/issues/93)) ([efde3c4](https://github.com/golgoth31/release-installer/commit/efde3c4b00b531332331073509e18fe8796f0593))
+
+
+### Bug Fixes
+
+* **deps:** update cargo dependencies ([#95](https://github.com/golgoth31/release-installer/issues/95)) ([7418fd3](https://github.com/golgoth31/release-installer/commit/7418fd37244472052e7b4d610240af247f86ac55))
+
 ## [2.2.1](https://github.com/golgoth31/release-installer/compare/v2.2.0...v2.2.1) (2026-12-21)
 
 
