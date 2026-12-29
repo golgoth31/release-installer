@@ -1,0 +1,4 @@
+# cross does not forward host variables on its own. Without these, build.rs embeds the version
+# `dev`, and self-update rejects the binary.
+[build.env]
+passthrough = ["RI_VERSION", "RI_BUILD_DATE", "RI_BUILT_BY"]

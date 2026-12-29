@@ -25,27 +25,41 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-  goreleaser:
-    name: Build and release
+  # This workflow runs on a push to master, so the version is the release-please tag and not
+  # `github.ref_name`.
+  build:
+    name: Build
     needs: release-please
     if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.release-please.outputs.tag_name }}
+      ref: ${{ needs.release-please.outputs.tag_name }}
+
+  publish:
+    name: Verify and publish artifacts
+    needs: [release-please, build]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
+    env:
+      VERSION: ${{ needs.release-please.outputs.tag_name }}
     steps:
-      - name: Check out the release tag
-        uses: actions/checkout@v7
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
         with:
-          ref: ${{ needs.release-please.outputs.tag_name }}
-          fetch-depth: 0
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: go.mod
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v7
-        with:
-          version: latest
-          args: release --clean
+          path: dist
+          merge-multiple: true
+      - name: Combine and verify checksums
+        run: |
+          cd dist
+          # These are the names that `ri update` requests.
+          for platform in linux_amd64 linux_arm64 linux_armv7 darwin_amd64 darwin_arm64; do
+            test -f "ri_${VERSION}_${platform}"
+          done
+          cat ri_*.sha256 > "ri_${VERSION}_SHA256SUMS.txt"
+          sha256sum -c "ri_${VERSION}_SHA256SUMS.txt"
+          rm ri_*.sha256
+      - name: Upload to the release created by release-please
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$VERSION" dist/ri_* --clobber

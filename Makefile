@@ -1,91 +1,69 @@
-#-----------------------------------------------------------------------------
-# Global Variables
-#-----------------------------------------------------------------------------
+VERSION ?= $(shell git describe --tags --always 2>/dev/null || printf dev)
+DIST_DIR ?= dist
+RI_VERSION ?= $(VERSION)
+RI_BUILD_DATE ?= $(shell date -u +'%Y-%m-%dT%H:%M:%SZ')
+RI_BUILT_BY ?= make
 
-DOCKER_USER ?= $(DOCKER_USER)
-DOCKER_PASS ?=
+LINUX_AMD64_TARGET := x86_64-unknown-linux-musl
+LINUX_ARM64_TARGET := aarch64-unknown-linux-musl
+LINUX_ARMV7_TARGET := armv7-unknown-linux-musleabihf
+DARWIN_AMD64_TARGET := x86_64-apple-darwin
+DARWIN_ARM64_TARGET := aarch64-apple-darwin
 
-DOCKER_BUILD_ARGS := --build-arg HTTP_PROXY=$(http_proxy) --build-arg HTTPS_PROXY=$(https_proxy)
-DOCKER_AMD64_ARGS := --build-arg GOARM= --build-arg GOARCH=amd64
-DOCKER_ARM64_ARGS := --build-arg GOARM= --build-arg GOARCH=arm64
-DOCKER_ARMV7_ARGS := --build-arg GOARM=7 --build-arg GOARCH=arm
-APP_VERSION := latest
-PACKAGE ?= $(shell go list ./... | grep configs)
-VERSION ?= $(shell git describe --tags --always || git rev-parse --short HEAD)
-GIT_COMMIT=$(shell git rev-parse HEAD)
-BUILD_DATE=$(shell date -u +'%Y-%m-%dT%H:%M:%SZ')
+ARTIFACT_NAMES := \
+	ri_$(VERSION)_linux_amd64 \
+	ri_$(VERSION)_linux_arm64 \
+	ri_$(VERSION)_linux_armv7 \
+	ri_$(VERSION)_darwin_amd64 \
+	ri_$(VERSION)_darwin_arm64
+SHA256 := $(shell if command -v sha256sum >/dev/null 2>&1; then printf sha256sum; else printf 'shasum -a 256'; fi)
 
-GOLINTER:=$(shell command -v golangci-lint 2> /dev/null)
+.PHONY: build test lint fmt artifacts \
+	artifact-linux-amd64 artifact-linux-arm64 artifact-linux-armv7 \
+	artifact-darwin-amd64 artifact-darwin-arm64
 
-override LDFLAGS += \
-  -X ${PACKAGE}.Version=${VERSION} \
-  -X ${PACKAGE}.BuildDate=${BUILD_DATE} \
-  -X ${PACKAGE}.GitCommit=${GIT_COMMIT} \
-
-
-#-----------------------------------------------------------------------------
-# BUILD
-#-----------------------------------------------------------------------------
-
-.PHONY: default build test publish build_local lint artifact_linux artifact_darwin deploy
-default:  test lint build swagger
+build:
+	cargo build
 
 test:
-	go test -v ./...
+	cargo test --all-targets
 
-run:
-	go mod tidy
-	go run main.go
-
-build_local:
-	go build -ldflags '${LDFLAGS}' -o ./ri main.go
-build_amd64:
-	docker build $(DOCKER_BUILD_ARGS) $(DOCKER_AMD64_ARGS) -t golgoth31/ri:$(APP_VERSION) -f ./build/Dockerfile .
-	docker push golgoth31/ri:$(APP_VERSION)
-build_arm64:
-	docker build $(DOCKER_BUILD_ARGS) $(DOCKER_ARM64_ARGS) -t golgoth31/ri:$(APP_VERSION) -f ./build/Dockerfile .
-build_armv7:
-	docker build $(DOCKER_BUILD_ARGS) $(DOCKER_ARMV7_ARGS) -t golgoth31/ri:$(APP_VERSION) -f ./build/Dockerfile .
 lint:
-# ifndef GOLINTER
-# 	GO111MODULE=on go get github.com/golangci/golangci-lint/cmd/golangci-lint@v1.24
-# endif
-# 	golangci-lint run
+	cargo clippy --all-targets -- -D warnings
 
-artifact_linux_amd64:
-	GOARCH=amd64 GOPROXY=https://proxy.golang.org CGO_ENABLED=0 GOOS=linux go build -ldflags '${LDFLAGS}' -o ri-linux-amd64
-	sha256sum ri-linux-amd64 >> ri_SHA256SUMS.txt
-artifact_linux_arm64:
-	GOARCH=arm64 GOPROXY=https://proxy.golang.org CGO_ENABLED=0 GOOS=linux go build -ldflags '${LDFLAGS}' -o ri-linux-arm64
-	sha256sum ri-linux-arm64 >> ri_SHA256SUMS.txt
-artifact_linux_armv7:
-	GOARM=7 GOARCH=arm GOPROXY=https://proxy.golang.org CGO_ENABLED=0 GOOS=linux go build -ldflags '${LDFLAGS}' -o ri-linux-armv7
-	sha256sum ri-linux-armv7 >> ri_SHA256SUMS.txt
-artifact_darwin_amd64:
-	GOARCH=amd64 GOPROXY=https://proxy.golang.org CGO_ENABLED=0 GOOS=darwin go build -ldflags '${LDFLAGS}' -o ri-darwin-amd64
-	sha256sum ri-darwin-amd64 >> ri_SHA256SUMS.txt
+fmt:
+	cargo fmt --check
 
-artifact_all: artifact_linux_amd64 artifact_linux_arm64 artifact_linux_armv7 artifact_darwin
+# Only for artifacts: a new build date makes Cargo rebuild ri every time.
+artifact-%: export RI_VERSION := $(RI_VERSION)
+artifact-%: export RI_BUILD_DATE := $(RI_BUILD_DATE)
+artifact-%: export RI_BUILT_BY := $(RI_BUILT_BY)
 
-#-----------------------------------------------------------------------------
-# PUBLISH
-#-----------------------------------------------------------------------------
+artifacts: artifact-linux-amd64 artifact-linux-arm64 artifact-linux-armv7 artifact-darwin-amd64 artifact-darwin-arm64
+	cd $(DIST_DIR) && $(SHA256) $(ARTIFACT_NAMES) > ri_$(VERSION)_SHA256SUMS.txt
+	cd $(DIST_DIR) && $(SHA256) -c ri_$(VERSION)_SHA256SUMS.txt
 
-.PHONY: publish
+artifact-linux-amd64:
+	cross build --release --locked --target $(LINUX_AMD64_TARGET)
+	mkdir -p $(DIST_DIR)
+	cp target/$(LINUX_AMD64_TARGET)/release/ri $(DIST_DIR)/ri_$(VERSION)_linux_amd64
 
-publish:
-	docker push $(DOCKER_USER)/ri:$(APP_VERSION)
+artifact-linux-arm64:
+	cross build --release --locked --target $(LINUX_ARM64_TARGET)
+	mkdir -p $(DIST_DIR)
+	cp target/$(LINUX_ARM64_TARGET)/release/ri $(DIST_DIR)/ri_$(VERSION)_linux_arm64
 
-#-----------------------------------------------------------------------------
-# CLEAN
-#-----------------------------------------------------------------------------
+artifact-linux-armv7:
+	cross build --release --locked --target $(LINUX_ARMV7_TARGET)
+	mkdir -p $(DIST_DIR)
+	cp target/$(LINUX_ARMV7_TARGET)/release/ri $(DIST_DIR)/ri_$(VERSION)_linux_armv7
 
-.PHONY: clean
+artifact-darwin-amd64:
+	cargo build --release --locked --target $(DARWIN_AMD64_TARGET)
+	mkdir -p $(DIST_DIR)
+	cp target/$(DARWIN_AMD64_TARGET)/release/ri $(DIST_DIR)/ri_$(VERSION)_darwin_amd64
 
-clean:
-	rm -rf ri
-
-PROTOC_IMAGE := docker.io/rvolosatovs/protoc:v6.0.1
-
-build_proto:
-	docker run --rm -v $$(pwd):$$(pwd) -w $$(pwd) $(PROTOC_IMAGE) -I. --go_out=${GOPATH}/src proto/*
+artifact-darwin-arm64:
+	cargo build --release --locked --target $(DARWIN_ARM64_TARGET)
+	mkdir -p $(DIST_DIR)
+	cp target/$(DARWIN_ARM64_TARGET)/release/ri $(DIST_DIR)/ri_$(VERSION)_darwin_arm64

@@ -5,7 +5,7 @@
   "include-v-in-tag": true,
   "packages": {
     ".": {
-      "release-type": "go",
+      "release-type": "rust",
       "package-name": "release-installer",
       "changelog-path": "CHANGELOG.md"
     }

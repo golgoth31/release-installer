@@ -1,12 +1,32 @@
-apiVersion: install/v1
-kind: Install
+apiVersion: reference/v1
+kind: Reference
 metadata:
-  name: terraform
+  name: hugo
+  web: https://example.test/hugo
 spec:
-  release: 0.13.0
-  os: linux
-  arch: amd64
-  default: true
+  repo:
+    type: github
+    name: hugo
+    owner: gohugoio
+  file:
+    url: "https://example.test/releases/download/{{ .Version }}"
+    src: "hugo_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    binary: hugo
+    mode: file
+    binaryPath: "."
+    link: ""
   checksum:
-    hash:
-    value:
+    check: true
+    url: "https://example.test/releases/download/{{ .Version }}"
+    file: "hugo_{{ .Version }}_SHA256SUMS.txt"
+    format: sha256
+  available:
+    os:
+      linux: linux
+      windows: windows
+      darwin: darwin
+    arch:
+      i386: "386"
+      amd64: amd64
+      arm64: arm64
+      arm: armv7

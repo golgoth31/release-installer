@@ -1,0 +1,111 @@
+name: Build
+
+# Shared by pull requests and releases, so that a pull request tests the release build.
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version to embed in the binaries and artifact names
+        required: true
+        type: string
+      ref:
+        description: Git ref to build (default is the ref that triggered the caller)
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # musl gives static binaries that run on any Linux distribution.
+          - target: x86_64-unknown-linux-musl
+            os: linux
+            arch: amd64
+            runner: ubuntu-latest
+            cross: true
+            runnable: true
+          - target: aarch64-unknown-linux-musl
+            os: linux
+            arch: arm64
+            runner: ubuntu-latest
+            cross: true
+            runnable: false
+          - target: armv7-unknown-linux-musleabihf
+            os: linux
+            arch: armv7
+            runner: ubuntu-latest
+            cross: true
+            runnable: false
+          # The Apple toolchain builds both architectures on Apple silicon.
+          - target: x86_64-apple-darwin
+            os: darwin
+            arch: amd64
+            runner: macos-latest
+            cross: false
+            runnable: false
+          - target: aarch64-apple-darwin
+            os: darwin
+            arch: arm64
+            runner: macos-latest
+            cross: false
+            runnable: true
+    env:
+      RI_VERSION: ${{ inputs.version }}
+      RI_BUILT_BY: github-actions
+      TARGET: ${{ matrix.target }}
+      ARTIFACT: ri_${{ inputs.version }}_${{ matrix.os }}_${{ matrix.arch }}
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Set build date
+        run: echo "RI_BUILD_DATE=$(date -u +'%Y-%m-%dT%H:%M:%SZ')" >> "$GITHUB_ENV"
+      # Published binaries never come from a restored cache.
+      - name: Cache dependencies
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+      - name: Install cross
+        if: ${{ matrix.cross }}
+        uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cross@0.2.5
+      - name: Build with Cargo
+        if: ${{ !matrix.cross }}
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Build with cross
+        if: ${{ matrix.cross }}
+        run: cross build --release --locked --target "$TARGET"
+      - name: Package the binary
+        run: |
+          mkdir -p dist
+          cp "target/$TARGET/release/ri" "dist/$ARTIFACT"
+          cd dist
+          shasum -a 256 "$ARTIFACT" > "$ARTIFACT.sha256"
+      # Self-update rejects a binary that does not report the release tag.
+      - name: Check the embedded version
+        run: grep -aqF -- "$RI_VERSION" "dist/$ARTIFACT"
+      - name: Check the reported version
+        if: ${{ matrix.runnable }}
+        run: |
+          test "$("dist/$ARTIFACT" version | head -n 1)" = "Version: $RI_VERSION"
+      - name: Upload the artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ri-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error

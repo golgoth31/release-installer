@@ -1,0 +1,12 @@
+apiVersion: release/v1
+kind: Release
+metadata:
+  name: hugo
+  web: https://example.test/hugo
+spec:
+  version: v0.172.4
+  os: darwin
+  arch: arm64
+  path: ~/bin
+  binary: hugo
+  default: false

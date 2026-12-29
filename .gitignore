@@ -15,3 +15,5 @@
 # vendor/
 # Added by goreleaser init:
 dist/
+docs/superpowers/plans/
+/target

@@ -2,10 +2,11 @@
 
 After a coding change:
 
-1. `gofmt -w` on edited Go files.
-2. `go test -v ./...`
-3. `golangci-lint run` when Go sources changed. CI pins golangci-lint **v1.54.1** and Go **1.27.5**.
-4. If `proto/*.proto` changed: `make build_proto` and include regenerated `pkg/proto` files.
-5. If CLI flags/commands changed: sanity-check `go run main.go --help` (and the touched subcommand).
+1. Run `cargo fmt --all`.
+2. Run `cargo test --all-targets`.
+3. Run `cargo clippy --all-targets -- -D warnings`.
+4. Run `cargo build --release`.
+5. If CLI flags or commands changed, sanity-check `cargo run -- --help` and the touched subcommand.
+6. If release workflow or release-please configuration changed, parse the YAML/JSON and verify the release-please integration.
 
-Do not treat Makefile `lint` as the gate; that recipe is commented out.
+Do not claim GitHub Actions execution or execution of Linux binaries on macOS without actually running them.

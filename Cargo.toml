@@ -1,0 +1,30 @@
+[package]
+name = "ri"
+version = "2.2.1"
+edition = "2024"
+default-run = "ri"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+dirs = "7.0.0"
+flate2 = "1.2.0"
+gtmpl-ng = { version = "1.0.0", features = ["helm-functions"] }
+hex = "0.4.3"
+log = "0.4.35"
+quick-xml = "0.42.0"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+serde_yaml = "0.9.34"
+sha2 = "0.11.3"
+tar = "0.4.47"
+tempfile = "3.27.0"
+thiserror = "2.0.27"
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "time", "process", "signal"] }
+walkdir = "3.1.1"
+zip = "9.10.1"
+
+[dev-dependencies]
+assert_cmd = "2.2.2"
+httpmock = "0.9.1"
+predicates = "3.1.4"
